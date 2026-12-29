@@ -14,7 +14,7 @@ BASE_URL = "https://courses.aut.ac.ir"
 WEBHOOK_URL = os.getenv("N8N_WEBHOOK_URL", "").strip()
 COURSE_IDS = [114916]
 
-SEED_FIRST_RUN = True
+SEED_FIRST_RUN = False
 STATE_FILE = Path("aut_courses_state.json")
 
 
