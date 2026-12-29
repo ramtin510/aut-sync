@@ -1,5 +1,7 @@
 import os
+import re
 import time
+from datetime import datetime, timezone
 from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
@@ -13,8 +15,19 @@ LOGIN_URL = f"{BASE_URL}/login/index.php"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
 
+def extract_course_id(url: str) -> int | None:
+    m = re.search(r"[?&]id=(\d+)", url)
+    return int(m.group(1)) if m else None
+
+
+def extract_mod_info(url: str) -> tuple[str, str]:
+    m = re.search(r"/mod/([^/]+)/view\.php\?id=(\d+)", url)
+    if m:
+        return m.group(1), f"{m.group(1)}:{m.group(2)}"
+    return "other", url
+
+
 def login_via_sso(session: requests.Session) -> bool:
-    # ۱. باز کردن صفحه لاگین courses برای پیدا کردن لینک سامانه یکپارچه
     resp = session.get(LOGIN_URL, headers=HEADERS, timeout=30, allow_redirects=True)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
@@ -31,14 +44,10 @@ def login_via_sso(session: requests.Session) -> bool:
         print("SSO_LINK_NOT_FOUND")
         return False
 
-    print("SSO_LINK:", sso_link)
-
-    # ۲. رفتن به صفحه لاگین accounts.aut.ac.ir
     sso_resp = session.get(sso_link, headers=HEADERS, timeout=30, allow_redirects=True)
     sso_resp.raise_for_status()
-    print("SSO_PAGE:", sso_resp.url)
-
     sso_soup = BeautifulSoup(sso_resp.text, "html.parser")
+
     form = sso_soup.find("form")
     if not form:
         print("SSO_FORM_NOT_FOUND")
@@ -56,31 +65,134 @@ def login_via_sso(session: requests.Session) -> bool:
     payload[user_field] = AUT_USER
     payload[pass_field] = AUT_PASS
 
-    # ۳. ارسال یوزرنیم و پسورد به سامانه یکپارچه
     after = session.post(action, data=payload, headers=HEADERS, timeout=30, allow_redirects=True)
     after.raise_for_status()
-    print("AFTER_SSO_LOGIN:", after.url)
-
     return "courses.aut.ac.ir" in after.url and "login/index.php" not in after.url
 
 
-def get_courses(session: requests.Session) -> list[dict]:
-    courses = []
-    seen = set()
+def fetch_moodle_courses_api(session: requests.Session, sesskey: str, classification: str) -> list[dict]:
+    api_url = (
+        f"{BASE_URL}/lib/ajax/service.php"
+        f"?sesskey={sesskey}&info=core_course_get_enrolled_courses_by_timeline_classification"
+    )
+    body = [
+        {
+            "index": 0,
+            "methodname": "core_course_get_enrolled_courses_by_timeline_classification",
+            "args": {
+                "offset": 0,
+                "limit": 0,
+                "classification": classification,
+                "sort": "fullname",
+                "customfieldname": "",
+                "customfieldvalue": "",
+            },
+        }
+    ]
+    r = session.post(api_url, json=body, headers=HEADERS, timeout=30)
+    r.raise_for_status()
+    data = r.json()
+    if isinstance(data, list) and data and not data[0].get("error"):
+        return data[0].get("data", {}).get("courses", [])
+    return []
+
+
+def get_latest_term_courses(session: requests.Session) -> list[dict]:
+    """دریافت خودکار فقط درس‌های ترم اخیر (اول از API مودل، در صورت خطا از HTML)."""
+    sesskey = None
+    html_courses = []
+    seen_urls = set()
 
     for path in ["/my/", "/my/courses.php"]:
         resp = session.get(f"{BASE_URL}{path}", headers=HEADERS, timeout=30)
         if resp.status_code != 200:
             continue
+        if not sesskey:
+            m = re.search(r'"sesskey"\s*:\s*"([^"]+)"', resp.text)
+            if m:
+                sesskey = m.group(1)
+
         soup = BeautifulSoup(resp.text, "html.parser")
         for a in soup.find_all("a", href=True):
             full_url = urljoin(resp.url, a["href"].strip())
-            if "course/view.php?id=" in full_url and full_url not in seen:
+            if "course/view.php?id=" in full_url and full_url not in seen_urls:
                 title = " ".join(a.get_text(" ", strip=True).split())
                 if title:
-                    seen.add(full_url)
-                    courses.append({"title": title, "url": full_url})
-    return courses
+                    seen_urls.add(full_url)
+                    html_courses.append({"title": title, "url": full_url})
+
+    # روش ۱ و ۲: استفاده از API رسمی مودل (inprogress یا startdate)
+    if sesskey:
+        try:
+            all_api = fetch_moodle_courses_api(session, sesskey, "all")
+            inprogress_api = fetch_moodle_courses_api(session, sesskey, "inprogress")
+
+            if inprogress_api and len(inprogress_api) < len(all_api):
+                print(f"TERM_METHOD: moodle_inprogress ({len(inprogress_api)}/{len(all_api)})")
+                return [
+                    {"title": c.get("fullname", "").strip(), "url": c.get("viewurl", "")}
+                    for c in inprogress_api
+                    if c.get("viewurl")
+                ]
+
+            if all_api:
+                now_ts = int(datetime.now(timezone.utc).timestamp())
+                valid_starts = [
+                    c.get("startdate", 0)
+                    for c in all_api
+                    if 0 < c.get("startdate", 0) <= now_ts + 60 * 86400
+                ]
+                if valid_starts:
+                    latest_start = max(valid_starts)
+                    recent = [
+                        {"title": c.get("fullname", "").strip(), "url": c.get("viewurl", "")}
+                        for c in all_api
+                        if c.get("viewurl") and c.get("startdate", 0) >= latest_start - 90 * 86400
+                    ]
+                    if recent and len(recent) < len(all_api):
+                        print(f"TERM_METHOD: moodle_startdate ({len(recent)}/{len(all_api)})")
+                        return recent
+        except Exception as e:
+            print("MOODLE_API_FALLBACK:", e)
+
+    # روش ۳ (پشتیبان): انتخاب درس‌هایی که در بازه ۳۰۰۰ واحدی نزدیک به بیشترین course_id هستند
+    with_ids = [(extract_course_id(c["url"]), c) for c in html_courses]
+    with_ids = [(cid, c) for cid, c in with_ids if cid is not None]
+    if not with_ids:
+        return html_courses
+
+    max_id = max(cid for cid, _ in with_ids)
+    selected = [c for cid, c in with_ids if max_id - cid <= 3000]
+    print(f"TERM_METHOD: id_window (max_id={max_id}, {len(selected)}/{len(html_courses)})")
+    return selected
+
+
+def get_assignment_deadline(session: requests.Session, assign_url: str) -> str | None:
+    """استخراج مهلت تحویل (Due date) از صفحه تکلیف در مودل."""
+    try:
+        resp = session.get(assign_url, headers=HEADERS, timeout=20)
+        if resp.status_code != 200:
+            return None
+        soup = BeautifulSoup(resp.text, "html.parser")
+        keywords = ["مهلت", "موعد", "تاریخ تحویل", "تحویل تا", "due", "deadline"]
+
+        dates_box = soup.find(attrs={"data-region": "activity-dates"})
+        if dates_box:
+            for div in dates_box.find_all("div"):
+                txt = " ".join(div.get_text(" ", strip=True).split())
+                if any(k in txt.lower() for k in keywords):
+                    return txt
+
+        for tr in soup.find_all("tr"):
+            cells = tr.find_all(["th", "td"])
+            if len(cells) >= 2:
+                label = " ".join(cells[0].get_text(" ", strip=True).split()).lower()
+                val = " ".join(cells[1].get_text(" ", strip=True).split())
+                if any(k in label for k in keywords) and val:
+                    return val
+    except Exception:
+        pass
+    return None
 
 
 def get_course_items(session: requests.Session, course_url: str) -> list[dict]:
@@ -96,7 +208,19 @@ def get_course_items(session: requests.Session, course_url: str) -> list[dict]:
             title = " ".join(a.get_text(" ", strip=True).split())
             if title:
                 seen.add(full_url)
-                items.append({"title": title[:200], "url": full_url})
+                mod_type, key = extract_mod_info(full_url)
+                item = {
+                    "key": key,
+                    "type": mod_type,
+                    "title": title[:200],
+                    "url": full_url,
+                }
+                if mod_type == "assign":
+                    deadline = get_assignment_deadline(session, full_url)
+                    if deadline:
+                        item["deadline"] = deadline
+                    time.sleep(0.2)
+                items.append(item)
     return items
 
 
@@ -105,33 +229,36 @@ def main() -> None:
         raise RuntimeError("یکی از Secretهای AUT_USER / AUT_PASS / N8N_WEBHOOK_URL خالی است.")
 
     session = requests.Session()
-    ok = login_via_sso(session)
-    if not ok:
+    if not login_via_sso(session):
         print("LOGIN_FAILED")
         return
 
-    courses = get_courses(session)
-    print(f"COURSES_FOUND: {len(courses)}")
+    term_courses = get_latest_term_courses(session)
+    print("SELECTED_COURSES:", [c["title"] for c in term_courses])
 
     result = []
-    for c in courses:
+    total_items = 0
+    for c in term_courses:
         items = get_course_items(session, c["url"])
+        total_items += len(items)
         result.append({
             "course": c["title"],
             "url": c["url"],
             "items_count": len(items),
             "items": items,
         })
-        time.sleep(0.5)
+        time.sleep(0.3)
 
     payload = {
-        "mode": "full_dump",
+        "mode": "latest_term_full_dump",
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "courses_count": len(result),
+        "total_items": total_items,
         "courses": result,
     }
 
     r = requests.post(WEBHOOK_URL, json=payload, timeout=30)
-    print("WEBHOOK_STATUS:", r.status_code)
+    print("WEBHOOK_STATUS:", r.status_code, "| COURSES:", len(result), "| ITEMS:", total_items)
 
 
 if __name__ == "__main__":
