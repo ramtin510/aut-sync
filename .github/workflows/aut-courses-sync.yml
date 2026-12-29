@@ -2,31 +2,27 @@ name: AUT Courses Sync
 
 on:
   schedule:
-    - cron: "30 4 * * *"
+    - cron: '30 4 * * *'   # 08:00 AM Tehran (UTC+3:30)
+    - cron: '30 13 * * *'  # 05:00 PM Tehran (UTC+3:30)
   workflow_dispatch:
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: '3.11'
 
       - name: Install dependencies
         run: pip install requests beautifulsoup4
 
-      - name: Restore state cache
-        uses: actions/cache@v4
-        with:
-          path: aut_courses_state.json
-          key: aut-courses-state-${{ github.run_id }}
-          restore-keys: |
-            aut-courses-state-
-
-      - name: Run CAS sync script
+      - name: Run aut_sync.py
         env:
           AUT_USER: ${{ secrets.AUT_USER }}
           AUT_PASS: ${{ secrets.AUT_PASS }}
