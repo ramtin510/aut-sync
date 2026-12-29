@@ -10,51 +10,76 @@ WEBHOOK_URL = os.environ.get("N8N_WEBHOOK_URL", "").strip()
 
 BASE_URL = "https://courses.aut.ac.ir"
 LOGIN_URL = f"{BASE_URL}/login/index.php"
-DASHBOARD_URL = f"{BASE_URL}/my/"
-HEADERS = {"User-Agent": "Mozilla/5.0"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
 
-def login(session: requests.Session) -> None:
+def login_via_sso(session: requests.Session) -> bool:
+    # ۱. باز کردن صفحه لاگین courses برای پیدا کردن لینک سامانه یکپارچه
     resp = session.get(LOGIN_URL, headers=HEADERS, timeout=30, allow_redirects=True)
     resp.raise_for_status()
-    print("LOGIN_PAGE:", resp.url)
-
     soup = BeautifulSoup(resp.text, "html.parser")
-    form = soup.find("form")
-    if not form:
-        raise RuntimeError("فرم لاگین پیدا نشد.")
 
-    action = urljoin(resp.url, form.get("action") or resp.url)
+    sso_link = None
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        text = a.get_text(" ", strip=True)
+        if any(k in href.lower() for k in ["oauth2", "oidc", "accounts.aut.ac.ir", "saml", "cas"]) or "یکپارچه" in text:
+            sso_link = urljoin(resp.url, href)
+            break
+
+    if not sso_link:
+        print("SSO_LINK_NOT_FOUND")
+        return False
+
+    print("SSO_LINK:", sso_link)
+
+    # ۲. رفتن به صفحه لاگین accounts.aut.ac.ir
+    sso_resp = session.get(sso_link, headers=HEADERS, timeout=30, allow_redirects=True)
+    sso_resp.raise_for_status()
+    print("SSO_PAGE:", sso_resp.url)
+
+    sso_soup = BeautifulSoup(sso_resp.text, "html.parser")
+    form = sso_soup.find("form")
+    if not form:
+        print("SSO_FORM_NOT_FOUND")
+        return False
+
+    action = urljoin(sso_resp.url, form.get("action") or sso_resp.url)
     payload = {}
     for inp in form.find_all("input"):
         name = inp.get("name")
         if name:
             payload[name] = inp.get("value", "")
 
-    user_field = next((k for k in payload if "user" in k.lower()), "username")
+    user_field = next((k for k in payload if "user" in k.lower() or "email" in k.lower()), "username")
     pass_field = next((k for k in payload if "pass" in k.lower()), "password")
     payload[user_field] = AUT_USER
     payload[pass_field] = AUT_PASS
 
-    r = session.post(action, data=payload, headers=HEADERS, timeout=30, allow_redirects=True)
-    r.raise_for_status()
-    print("AFTER_LOGIN:", r.url)
+    # ۳. ارسال یوزرنیم و پسورد به سامانه یکپارچه
+    after = session.post(action, data=payload, headers=HEADERS, timeout=30, allow_redirects=True)
+    after.raise_for_status()
+    print("AFTER_SSO_LOGIN:", after.url)
+
+    return "courses.aut.ac.ir" in after.url and "login/index.php" not in after.url
 
 
 def get_courses(session: requests.Session) -> list[dict]:
-    resp = session.get(DASHBOARD_URL, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-
     courses = []
     seen = set()
-    for a in soup.find_all("a", href=True):
-        full_url = urljoin(resp.url, a["href"].strip())
-        if "course/view.php?id=" in full_url and full_url not in seen:
-            title = " ".join(a.get_text(" ", strip=True).split())
-            if title:
-                seen.add(full_url)
-                courses.append({"title": title, "url": full_url})
+
+    for path in ["/my/", "/my/courses.php"]:
+        resp = session.get(f"{BASE_URL}{path}", headers=HEADERS, timeout=30)
+        if resp.status_code != 200:
+            continue
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for a in soup.find_all("a", href=True):
+            full_url = urljoin(resp.url, a["href"].strip())
+            if "course/view.php?id=" in full_url and full_url not in seen:
+                title = " ".join(a.get_text(" ", strip=True).split())
+                if title:
+                    seen.add(full_url)
+                    courses.append({"title": title, "url": full_url})
     return courses
 
 
@@ -80,7 +105,10 @@ def main() -> None:
         raise RuntimeError("یکی از Secretهای AUT_USER / AUT_PASS / N8N_WEBHOOK_URL خالی است.")
 
     session = requests.Session()
-    login(session)
+    ok = login_via_sso(session)
+    if not ok:
+        print("LOGIN_FAILED")
+        return
 
     courses = get_courses(session)
     print(f"COURSES_FOUND: {len(courses)}")
