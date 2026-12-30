@@ -496,3 +496,32 @@ def main():
         "weekly_schedule": weekly_schedule,
         "exam_schedule": exam_schedule,
     }
+    
+if DEBUG_MODE:
+        with open(os.path.join(DEBUG_DIR, "portal_output.json"), "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+
+    print(
+        json.dumps(
+            {
+                "semester": semester,
+                "newspaper_items": len(newspaper),
+                "courses_checked": len(courses_grades),
+                "courses_with_grades": sum(1 for c in courses_grades if c["grades"]),
+                "weekly_tables": len(weekly_schedule["tables"]),
+                "exam_tables": len(exam_schedule["tables"]),
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    if WEBHOOK_URL:
+        resp = requests.post(WEBHOOK_URL, json=payload, timeout=45)
+        resp.raise_for_status()
+        print(f"Webhook delivered: HTTP {resp.status_code}")
+    else:
+        print("N8N_PORTAL_WEBHOOK_URL is not set; skipped webhook POST.")
+
+
+if __name__ == "__main__":
+    main()
