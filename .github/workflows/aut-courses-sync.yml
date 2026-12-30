@@ -22,7 +22,7 @@ jobs:
       - name: Install dependencies
         run: pip install requests beautifulsoup4
 
-      - name: Run aut_sync.py
+      - name: Run aut_courses_sync.py
         env:
           AUT_USER: ${{ secrets.AUT_USER }}
           AUT_PASS: ${{ secrets.AUT_PASS }}
