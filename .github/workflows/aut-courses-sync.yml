@@ -27,4 +27,4 @@ jobs:
           AUT_USER: ${{ secrets.AUT_USER }}
           AUT_PASS: ${{ secrets.AUT_PASS }}
           N8N_WEBHOOK_URL: ${{ secrets.N8N_WEBHOOK_URL }}
-        run: python aut_sync.py
+        run: python aut_courses_sync.py
