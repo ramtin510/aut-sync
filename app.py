@@ -8,8 +8,8 @@ app = FastAPI()
 
 SCRIPTS = {
     "courses": "aut_courses_sync.py",
+    "portal": "aut_portal_sync.py",
 }
-
 last_runs = {}
 
 
