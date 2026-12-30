@@ -184,7 +184,11 @@ def open_academic_info(page):
     if not clicked:
         page.go_back()
 
-    page.get_by_text("برنامه هفتگی", exact=False).first.wait_for(state="visible", timeout=30000)
+    loc = page.get_by_text("برنامه هفتگی", exact=False)
+for i in range(loc.count()):
+    if loc.nth(i).is_visible():
+        loc.nth(i).click()
+        break
     wait_settled(page, 2000)
 
 
