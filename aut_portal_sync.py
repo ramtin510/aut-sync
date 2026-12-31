@@ -926,4 +926,225 @@ def parse_exam_schedule_from_frame(frame):
 
 def scrape_weekly_schedule(page):
     print("Scraping برنامه هفتگی...")
-    target_page, is_popup = open_report_subpage(page
+    target_page, is_popup = open_report_subpage(page, "برنامه هفتگی")
+    try:
+        frame = wait_for_report_frame(
+            target_page,
+            ["روز/ساعت", "شنبه", "یک شنبه", "دوشنبه"],
+            timeout_ms=22000,
+        )
+        save_debug(target_page, "06_weekly_schedule")
+
+        items = parse_weekly_schedule_from_frame(frame)
+        if not items:
+            for f in target_page.frames:
+                if f == frame:
+                    continue
+                try:
+                    items = parse_weekly_schedule_from_frame(f)
+                    if items:
+                        break
+                except Exception:
+                    continue
+        return items
+    finally:
+        if is_popup:
+            try:
+                target_page.close()
+            except Exception:
+                pass
+        else:
+            click_breadcrumb_back(page)
+
+
+def scrape_exam_schedule(page):
+    print("Scraping برنامه امتحانی...")
+    target_page, is_popup = open_report_subpage(page, "برنامه امتحانی")
+    try:
+        frame = wait_for_report_frame(
+            target_page,
+            ["تاریخ و ساعت", "نام استاد", "شماره و گروه درس", "1405/", "1406/"],
+            timeout_ms=22000,
+        )
+        save_debug(target_page, "07_exam_schedule")
+
+        items = parse_exam_schedule_from_frame(frame)
+        if not items:
+            for f in target_page.frames:
+                if f == frame:
+                    continue
+                try:
+                    items = parse_exam_schedule_from_frame(f)
+                    if items:
+                        break
+                except Exception:
+                    continue
+        return items
+    finally:
+        if is_popup:
+            try:
+                target_page.close()
+            except Exception:
+                pass
+        else:
+            click_breadcrumb_back(page)
+
+
+def compute_content_hash(data: dict) -> str:
+    canonical = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def post_webhook(payload: dict):
+    if not WEBHOOK_URL:
+        print("N8N_PORTAL_WEBHOOK_URL is not set; skipped webhook POST.")
+        return
+    resp = requests.post(WEBHOOK_URL, json=payload, timeout=45)
+    resp.raise_for_status()
+    print(f"Webhook delivered: HTTP {resp.status_code}")
+
+
+def main():
+    started_at = time.monotonic()
+    semester = None
+    academic_summary = {}
+    newspaper = []
+    upcoming_tasks = []
+    courses_grades = []
+    exam_schedule = []
+    fetch_weekly = should_fetch_weekly_schedule()
+    weekly_schedule = [] if fetch_weekly else None
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                ],
+            )
+            context = browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                locale="fa-IR",
+                timezone_id="Asia/Tehran",
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                ),
+            )
+
+            # فقط مدیا و فایل‌های سنگین صفحه لاگین CAS مسدود شوند تا صفحه ورود و گزارش‌ساز پورتال مختل نشود
+            if not DEBUG_MODE:
+                def _route_filter(route):
+                    req = route.request
+                    if req.resource_type == "media":
+                        route.abort()
+                    elif req.resource_type in ("image", "font") and "accounts.aut.ac.ir" in req.url:
+                        route.abort()
+                    else:
+                        route.continue_()
+
+                context.route("**/*", _route_filter)
+
+            page = context.new_page()
+            page.set_default_timeout(20000)
+            page.set_default_navigation_timeout(35000)
+
+            try:
+                login_portal(page, retries=2)
+                newspaper = scrape_newspaper(page)
+                upcoming_tasks = scrape_upcoming_tasks(page)
+
+                try:
+                    semester, academic_summary, courses_grades = scrape_courses_grades(page)
+                except Exception as e:
+                    print(f"Warning scraping courses_grades: {e}")
+
+                if fetch_weekly:
+                    try:
+                        weekly_schedule = scrape_weekly_schedule(page)
+                    except Exception as e:
+                        print(f"Warning scraping weekly_schedule: {e}")
+                else:
+                    print("Skipping برنامه هفتگی (afternoon scheduled run).")
+
+                try:
+                    exam_schedule = scrape_exam_schedule(page)
+                except Exception as e:
+                    print(f"Warning scraping exam_schedule: {e}")
+            finally:
+                browser.close()
+
+        elapsed_sec = round(time.monotonic() - started_at, 1)
+
+        content_hash = compute_content_hash(
+            {
+                "semester": semester,
+                "academic_summary": academic_summary,
+                "newspaper": newspaper,
+                "upcoming_tasks": upcoming_tasks,
+                "courses_grades": courses_grades,
+                "exam_schedule": exam_schedule,
+            }
+        )
+
+        payload = {
+            "status": "ok",
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "elapsed_sec": elapsed_sec,
+            "content_hash": content_hash,
+            "semester": semester,
+            "academic_summary": academic_summary,
+            "newspaper": newspaper,
+            "upcoming_tasks": upcoming_tasks,
+            "courses_grades": courses_grades,
+            "exam_schedule": exam_schedule,
+            "weekly_schedule": weekly_schedule,
+        }
+
+        if DEBUG_MODE:
+            with open(os.path.join(DEBUG_DIR, "portal_output.json"), "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+
+        print(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "elapsed_sec": elapsed_sec,
+                    "content_hash": content_hash[:12],
+                    "semester": semester,
+                    "newspaper_items": len(newspaper),
+                    "upcoming_tasks": len(upcoming_tasks),
+                    "courses_checked": len(courses_grades),
+                    "courses_with_grades": sum(1 for c in courses_grades if c["grades"]),
+                    "exams_count": len(exam_schedule),
+                    "weekly_classes": len(weekly_schedule) if weekly_schedule is not None else "skipped",
+                },
+                ensure_ascii=False,
+            )
+        )
+
+        post_webhook(payload)
+
+    except Exception as err:
+        elapsed_sec = round(time.monotonic() - started_at, 1)
+        error_payload = {
+            "status": "error",
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "elapsed_sec": elapsed_sec,
+            "error_type": type(err).__name__,
+            "error_message": str(err)[:500],
+        }
+        print(f"FATAL ERROR: {error_payload}")
+        try:
+            post_webhook(error_payload)
+        except Exception as wh_err:
+            print(f"Failed to deliver error webhook: {wh_err}")
+        raise
+
+
+if __name__ == "__main__":
+    main()
