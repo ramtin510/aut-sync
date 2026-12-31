@@ -24,10 +24,29 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: |
-          pip install requests playwright
-          playwright install chromium
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-pip-portal-v1
+
+      - name: Install Python dependencies
+        run: pip install requests playwright
+
+      - name: Get Playwright version
+        id: pw-ver
+        run: echo "version=$(python -c 'import importlib.metadata; print(importlib.metadata.version("playwright"))')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium shell
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-pw-shell-${{ steps.pw-ver.outputs.version }}
+
+      - name: Install Chromium headless shell
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: playwright install chromium --only-shell || playwright install chromium
 
       - name: Run portal sync script
         env:
@@ -35,4 +54,5 @@ jobs:
           AUT_PASSWORD: ${{ secrets.AUT_PASS }}
           N8N_PORTAL_WEBHOOK_URL: ${{ secrets.N8N_PORTAL_WEBHOOK_URL }}
           AUT_PORTAL_DEBUG: "0"
+          FETCH_WEEKLY_SCHEDULE: "auto"
         run: python aut_portal_sync.py
