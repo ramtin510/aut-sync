@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 import requests
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
@@ -12,8 +13,8 @@ except Exception:
     pass
 
 PORTAL_URL = "https://portal.aut.ac.ir/"
-USERNAME = os.environ["AUT_USERNAME"]
-PASSWORD = os.environ["AUT_PASSWORD"]
+USERNAME = os.environ.get("AUT_USERNAME") or os.environ["AUT_USER"]
+PASSWORD = os.environ.get("AUT_PASSWORD") or os.environ["AUT_PASS"]
 WEBHOOK_URL = (
     os.environ.get("N8N_PORTAL_WEBHOOK_URL")
     or os.environ.get("N8N_WEBHOOK_URL")
@@ -25,9 +26,11 @@ DEBUG_DIR = "portal_debug"
 if DEBUG_MODE:
     os.makedirs(DEBUG_DIR, exist_ok=True)
 
+ACADEMIC_MARKER = 'text="برنامه هفتگی" >> visible=true'
+DETAIL_BTN_SELECTOR = 'button:has-text("جزئیات"):visible, a:has-text("جزئیات"):visible'
+
 
 def normalize_fa(text: str) -> str:
-    """یکسان‌سازی حروف عربی/فارسی (ي/ك) برای جلوگیری از خطا در جست‌وجوی متن."""
     if not text:
         return ""
     return (
@@ -58,20 +61,10 @@ def save_debug(page, name: str):
         pass
 
 
-def wait_settled(page, ms: int = 800):
-    try:
-        page.wait_for_load_state("networkidle", timeout=3500)
-    except PlaywrightTimeout:
-        pass
-    page.wait_for_timeout(ms)
-
-
-def wait_for_any_text(page, texts, timeout_ms: int = 45000) -> bool:
-    """صبر تا یکی از متن‌های مورد نظر در صفحه ظاهر شود."""
+def wait_for_any_text(page, texts, timeout_ms: int = 35000, step: int = 150) -> bool:
     norm_targets = [normalize_fa(t) for t in texts]
-    elapsed = 0
-    step = 500
-    while elapsed < timeout_ms:
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while time.monotonic() < deadline:
         try:
             body_text = normalize_fa(page.inner_text("body"))
             if any(t in body_text for t in norm_targets):
@@ -79,16 +72,29 @@ def wait_for_any_text(page, texts, timeout_ms: int = 45000) -> bool:
         except Exception:
             pass
         page.wait_for_timeout(step)
-        elapsed += step
     return False
 
 
-def click_visible(page, text: str, timeout_ms: int = 15000):
-    """کلیک روی اولین دکمه یا لینک قابل مشاهده با متن مشخص."""
+def is_academic_page_visible(page) -> bool:
+    try:
+        return page.locator(ACADEMIC_MARKER).count() > 0
+    except Exception:
+        return False
+
+
+def wait_for_academic_page(page, timeout_ms: int = 6000) -> bool:
+    try:
+        page.locator(ACADEMIC_MARKER).first.wait_for(state="visible", timeout=timeout_ms)
+        return True
+    except PlaywrightTimeout:
+        return False
+
+
+def click_visible(page, text: str, timeout_ms: int = 10000):
     for sel in (
         f'button:has-text("{text}"):visible',
         f'a:has-text("{text}"):visible',
-        f'input[value*="{text}"]:visible',
+        f'text="{text}" >> visible=true',
     ):
         loc = page.locator(sel)
         if loc.count() > 0:
@@ -96,71 +102,47 @@ def click_visible(page, text: str, timeout_ms: int = 15000):
             loc.first.click(timeout=timeout_ms)
             return
 
-    for exact_mode in (True, False):
-        loc = page.get_by_text(text, exact=exact_mode)
-        for i in range(loc.count()):
-            cand = loc.nth(i)
-            try:
-                if cand.is_visible():
-                    cand.scroll_into_view_if_needed()
-                    cand.click(timeout=timeout_ms)
-                    return
-            except Exception:
-                continue
+    loc = page.get_by_text(text, exact=False)
+    for i in range(loc.count()):
+        cand = loc.nth(i)
+        try:
+            if cand.is_visible():
+                cand.scroll_into_view_if_needed()
+                cand.click(timeout=timeout_ms)
+                return
+        except Exception:
+            continue
 
     raise RuntimeError(f"Visible element with text '{text}' not found.")
 
 
-def is_academic_page_visible(page) -> bool:
-    try:
-        loc = page.locator(
-            'button:has-text("برنامه هفتگی"):visible, '
-            'a:has-text("برنامه هفتگی"):visible, '
-            'button:has-text("برنامه امتحانی"):visible, '
-            'a:has-text("برنامه امتحانی"):visible'
-        )
-        if loc.count() > 0:
-            return True
-        txt_loc = page.get_by_text("برنامه هفتگی", exact=True)
-        for i in range(txt_loc.count()):
-            if txt_loc.nth(i).is_visible():
-                return True
-        return False
-    except Exception:
-        return False
-
-
-def wait_for_academic_page(page, timeout_ms: int = 8000) -> bool:
-    elapsed = 0
-    step = 400
-    while elapsed < timeout_ms:
-        if is_academic_page_visible(page):
-            return True
-        page.wait_for_timeout(step)
-        elapsed += step
-    return False
-
-
-def find_frame_with_text(page, keywords, timeout_ms: int = 12000):
-    """جست‌وجوی متن در صفحه اصلی و تمام iframeها (با یکسان‌سازی حروف عربی/فارسی)."""
+def find_frame_with_text(
+    page,
+    keywords,
+    timeout_ms: int = 8000,
+    require_table: bool = False,
+    step: int = 150,
+):
     norm_keywords = [normalize_fa(k) for k in keywords]
-    elapsed = 0
-    step = 400
-    while elapsed < timeout_ms:
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    matched_frame = None
+
+    while time.monotonic() < deadline:
         for frame in page.frames:
             try:
                 body_text = normalize_fa(frame.inner_text("body"))
                 if any(k in body_text for k in norm_keywords):
-                    return frame
+                    matched_frame = frame
+                    if not require_table or frame.locator("table tr").count() > 0:
+                        return frame
             except Exception:
                 continue
         page.wait_for_timeout(step)
-        elapsed += step
-    return page.main_frame
+
+    return matched_frame or page.main_frame
 
 
 def get_all_frames_text(page) -> str:
-    """جمع‌آوری متن صفحه اصلی و تمام iframeها."""
     chunks = []
     for frame in page.frames:
         try:
@@ -173,7 +155,6 @@ def get_all_frames_text(page) -> str:
 
 
 def extract_tables_and_lines(frame):
-    """استخراج تمام جدول‌ها و خطوط متنی تمیز از فریم گزارش."""
     tables = frame.evaluate(
         """() => {
             const out = [];
@@ -201,20 +182,18 @@ def extract_tables_and_lines(frame):
 
 def login_portal(page):
     print("Opening portal...")
-    page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60000)
-    wait_settled(page, 1200)
-    save_debug(page, "01_portal_login")
+    page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=45000)
 
     if "accounts.aut.ac.ir" not in page.url:
         sso_btn = page.get_by_text("ورود از درگاه سامانه یکپارچه", exact=False).first
-        sso_btn.wait_for(state="visible", timeout=30000)
+        sso_btn.wait_for(state="visible", timeout=25000)
+        save_debug(page, "01_portal_login")
         sso_btn.click()
         page.wait_for_url(
             "**/accounts.aut.ac.ir/**",
             wait_until="domcontentloaded",
-            timeout=30000,
+            timeout=25000,
         )
-        wait_settled(page, 1000)
 
     user_input = page.locator(
         'input[name="username"]:visible, input#username:visible, input[type="text"]:visible'
@@ -240,28 +219,22 @@ def login_portal(page):
         page.wait_for_url(
             "**/portal.aut.ac.ir/**",
             wait_until="commit",
-            timeout=60000,
+            timeout=45000,
         )
     except PlaywrightTimeout:
         print(f"TIMEOUT_URL: {page.url}")
         save_debug(page, "01b_after_submit_timeout")
         try:
-            err_txt = clean_text(page.inner_text("body"))[:500]
-            print(f"TIMEOUT_BODY: {err_txt}")
+            print(f"TIMEOUT_BODY: {clean_text(page.inner_text('body'))[:400]}")
         except Exception:
             pass
         raise
 
-    if not wait_for_any_text(page, ["روزنامه", "اطلاعات تحصیلی"], timeout_ms=45000):
+    if not wait_for_any_text(page, ["روزنامه", "اطلاعات تحصیلی"], timeout_ms=35000):
         print(f"DASHBOARD_TIMEOUT_URL: {page.url}")
         save_debug(page, "02_dashboard_timeout")
-        try:
-            print(f"DASHBOARD_TIMEOUT_BODY: {clean_text(page.inner_text('body'))[:500]}")
-        except Exception:
-            pass
         raise RuntimeError("Portal dashboard did not finish loading.")
 
-    wait_settled(page, 1200)
     save_debug(page, "02_dashboard")
     print("Logged in successfully.")
 
@@ -292,11 +265,10 @@ def scrape_newspaper(page):
     items = []
     try:
         header = page.get_by_text("روزنامه", exact=True).first
-        # اول بدون کلیک بخوان (چون در پورتال معمولاً از قبل باز است)
         items = _extract_newspaper_lines(header)
         if not items:
             header.click()
-            wait_settled(page, 800)
+            page.wait_for_timeout(400)
             items = _extract_newspaper_lines(header)
         save_debug(page, "03_newspaper")
     except Exception as e:
@@ -305,26 +277,24 @@ def scrape_newspaper(page):
 
 
 def click_breadcrumb_back(page) -> bool:
-    """کلیک روی لینک «اطلاعات تحصیلی» یا آیکون فلش برگشت در نوار بالای صفحه (بدون go_back)."""
-    # ۱) کلیک مستقیم روی «اطلاعات تحصیلی» در نوار breadcrumb یا منو
-    for exact_mode in (True, False):
-        loc = page.get_by_text("اطلاعات تحصیلی", exact=exact_mode)
-        for i in range(loc.count()):
-            cand = loc.nth(i)
-            try:
-                if cand.is_visible():
-                    cand.click(timeout=4000)
-                    if wait_for_academic_page(page, 4000):
-                        return True
-            except Exception:
-                continue
+    if is_academic_page_visible(page):
+        return True
 
-    # ۲) کلیک روی آیکون دایره‌ای فلش برگشت کنار «اطلاعات تحصیلی» در بالای صفحه
+    # ۱) کلیک مستقیم روی لینک «اطلاعات تحصیلی» در نوار مسیر بالا یا منو
+    loc = page.locator('text="اطلاعات تحصیلی" >> visible=true')
+    for i in range(loc.count()):
+        try:
+            loc.nth(i).click(timeout=3000)
+            if wait_for_academic_page(page, timeout_ms=4500):
+                return True
+        except Exception:
+            continue
+
+    # ۲) کلیک روی آیکون فلش برگشت کنار «اطلاعات تحصیلی» در نوار بالا
     try:
         clicked = page.evaluate(
             """() => {
-                const els = Array.from(document.querySelectorAll('*'));
-                for (const el of els) {
+                for (const el of document.querySelectorAll('*')) {
                     const txt = (el.innerText || '').trim();
                     if (txt === 'اطلاعات تحصیلی' || txt.startsWith('اطلاعات تحصیلی')) {
                         const rect = el.getBoundingClientRect();
@@ -342,7 +312,7 @@ def click_breadcrumb_back(page) -> bool:
                 return false;
             }"""
         )
-        if clicked and wait_for_academic_page(page, 4000):
+        if clicked and wait_for_academic_page(page, timeout_ms=4500):
             return True
     except Exception:
         pass
@@ -350,36 +320,29 @@ def click_breadcrumb_back(page) -> bool:
     return False
 
 
-def open_academic_info(page, state: dict):
+def open_academic_info(page):
     if is_academic_page_visible(page):
-        state.setdefault("academic_url", page.url)
         return
 
-    print("Opening اطلاعات تحصیلی...")
-
-    # ۱) برگشت از طریق نوار مسیر (breadcrumb) یا منوی سمت راست
     if click_breadcrumb_back(page):
-        state["academic_url"] = page.url
-        wait_settled(page, 600)
         return
 
-    # ۲) اگر همچنان در زیرصفحه گیر بود، بازگشت تمیز به صفحه اصلی پورتال و باز کردن مجدد
     try:
-        page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=30000)
-        wait_for_any_text(page, ["اطلاعات تحصیلی", "روزنامه"], timeout_ms=15000)
-        wait_settled(page, 800)
-        if click_breadcrumb_back(page):
-            state["academic_url"] = page.url
-            wait_settled(page, 800)
+        page.keyboard.press("Escape")
+        if wait_for_academic_page(page, timeout_ms=1500):
             return
     except Exception:
         pass
+
+    page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=30000)
+    wait_for_any_text(page, ["اطلاعات تحصیلی", "روزنامه"], timeout_ms=15000)
+    if click_breadcrumb_back(page):
+        return
 
     raise RuntimeError("Could not open اطلاعات تحصیلی page.")
 
 
 def parse_grades_from_text(text: str):
-    """استخراج نوع نمره، ضریب تأثیر و مقدار نمره از متن صفحه جزئیات نمره."""
     grades = []
     normalized = to_en_digits(text)
     pattern = re.compile(
@@ -415,9 +378,18 @@ def parse_grades_from_text(text: str):
     return grades
 
 
-def scrape_courses_grades(page, state: dict):
+def is_ta_or_zero_unit(card_text: str) -> bool:
+    norm = to_en_digits(card_text)
+    if "تدریس یار" in norm:
+        return True
+    if re.search(r"واحد\s*کل\s*:\s*0(?:\D|$)", norm):
+        return True
+    return False
+
+
+def scrape_courses_grades(page):
     print("Scraping course grades...")
-    open_academic_info(page, state)
+    open_academic_info(page)
     save_debug(page, "04_academic_info")
 
     semester = None
@@ -429,15 +401,14 @@ def scrape_courses_grades(page, state: dict):
     except Exception:
         pass
 
-    detail_selector = 'button:has-text("جزئیات"):visible, a:has-text("جزئیات"):visible'
-    count = page.locator(detail_selector).count()
+    count = page.locator(DETAIL_BTN_SELECTOR).count()
     print(f"Found {count} course cards with جزئیات.")
 
     results = []
     for idx in range(count):
         try:
-            open_academic_info(page, state)
-            btns = page.locator(detail_selector)
+            open_academic_info(page)
+            btns = page.locator(DETAIL_BTN_SELECTOR)
             if idx >= btns.count():
                 break
 
@@ -462,21 +433,37 @@ def scrape_courses_grades(page, state: dict):
             ]
             course_title = card_lines[0] if card_lines else f"Course #{idx + 1}"
 
+            # رد کردن کارت‌های تدریس‌یار / ۰ واحدی بدون اتلاف وقت
+            if is_ta_or_zero_unit(card_text):
+                results.append(
+                    {
+                        "course": course_title,
+                        "card_meta": card_lines[1:6],
+                        "grades": [],
+                    }
+                )
+                print(f"  - {course_title}: skipped (TA / 0 unit)")
+                continue
+
             btn.scroll_into_view_if_needed()
             btn.click()
 
-            # صبر برای باز شدن صفحه/فریم جزئیات نمره (با حروف نرمال‌شده)
+            # صبر سریع برای ناپدید شدن صفحه قبل و لود شدن محتوای جدول جزئیات
+            try:
+                page.locator(ACADEMIC_MARKER).first.wait_for(state="hidden", timeout=2500)
+            except PlaywrightTimeout:
+                pass
+
             find_frame_with_text(
                 page,
-                ["جزئیات نمره", "اساتید و جزئیات نمره", "نوع نمره"],
-                timeout_ms=8000,
+                ["تعداد:", "نوع نمره", "درصد مشارکت"],
+                timeout_ms=6500,
+                step=120,
             )
-            wait_settled(page, 600)
 
             if idx == 0:
                 save_debug(page, "05_sample_course_grade")
 
-            # خواندن متن از صفحه اصلی و تمام iframeها
             detail_text = get_all_frames_text(page)
             grades = parse_grades_from_text(detail_text)
 
@@ -489,41 +476,46 @@ def scrape_courses_grades(page, state: dict):
             )
             print(f"  - {course_title}: {len(grades)} grade(s)")
 
-            # برگشت سریع از طریق نوار مسیر بالای صفحه (بدون go_back)
             click_breadcrumb_back(page)
-            wait_settled(page, 400)
         except Exception as e:
             print(f"  - Warning scraping course #{idx + 1}: {e}")
 
     return semester, results
 
 
-def scrape_weekly_schedule(page, state: dict):
+def scrape_weekly_schedule(page):
     print("Scraping برنامه هفتگی...")
-    open_academic_info(page, state)
+    open_academic_info(page)
     click_visible(page, "برنامه هفتگی")
-    wait_settled(page, 1500)
 
     frame = find_frame_with_text(
-        page, ["برنامه هفتگی دانشجو", "شنبه", "یک شنبه"], timeout_ms=12000
+        page,
+        ["برنامه هفتگی دانشجو", "شنبه", "یک شنبه"],
+        timeout_ms=10000,
+        require_table=True,
+        step=150,
     )
     save_debug(page, "06_weekly_schedule")
 
     tables, lines = extract_tables_and_lines(frame)
+    click_breadcrumb_back(page)
     return {
         "tables": tables,
         "lines": lines,
     }
 
 
-def scrape_exam_schedule(page, state: dict):
+def scrape_exam_schedule(page):
     print("Scraping برنامه امتحانی...")
-    open_academic_info(page, state)
+    open_academic_info(page)
     click_visible(page, "برنامه امتحانی")
-    wait_settled(page, 1500)
 
     frame = find_frame_with_text(
-        page, ["برنامه امتحان", "تاریخ و ساعت", "نام درس"], timeout_ms=12000
+        page,
+        ["برنامه امتحان", "تاریخ و ساعت", "نام درس"],
+        timeout_ms=10000,
+        require_table=True,
+        step=150,
     )
     save_debug(page, "07_exam_schedule")
 
@@ -535,7 +527,7 @@ def scrape_exam_schedule(page, state: dict):
 
 
 def main():
-    state = {}
+    started_at = time.monotonic()
     semester = None
     newspaper = []
     courses_grades = []
@@ -556,30 +548,42 @@ def main():
             locale="fa-IR",
             timezone_id="Asia/Tehran",
         )
+
+        # در حالت عادی (بدون دیباگ)، دانلود عکس/فونت/مدیا را مسدود کن تا سریع و کم‌مصرف باشد
+        if not DEBUG_MODE:
+            context.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.resource_type in ("image", "media", "font")
+                else route.continue_(),
+            )
+
         page = context.new_page()
-        page.set_default_timeout(25000)
-        page.set_default_navigation_timeout(45000)
+        page.set_default_timeout(20000)
+        page.set_default_navigation_timeout(35000)
 
         try:
             login_portal(page)
             newspaper = scrape_newspaper(page)
 
             try:
-                semester, courses_grades = scrape_courses_grades(page, state)
+                semester, courses_grades = scrape_courses_grades(page)
             except Exception as e:
                 print(f"Warning scraping courses_grades: {e}")
 
             try:
-                weekly_schedule = scrape_weekly_schedule(page, state)
+                weekly_schedule = scrape_weekly_schedule(page)
             except Exception as e:
                 print(f"Warning scraping weekly_schedule: {e}")
 
             try:
-                exam_schedule = scrape_exam_schedule(page, state)
+                exam_schedule = scrape_exam_schedule(page)
             except Exception as e:
                 print(f"Warning scraping exam_schedule: {e}")
         finally:
             browser.close()
+
+    elapsed_sec = round(time.monotonic() - started_at, 1)
 
     payload = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -597,6 +601,7 @@ def main():
     print(
         json.dumps(
             {
+                "elapsed_sec": elapsed_sec,
                 "semester": semester,
                 "newspaper_items": len(newspaper),
                 "courses_checked": len(courses_grades),
