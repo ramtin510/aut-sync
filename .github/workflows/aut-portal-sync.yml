@@ -6,6 +6,10 @@ on:
     # ساعت 8:15 و 17:15 به وقت تهران (UTC+3:30)
     - cron: "45 4,13 * * *"
 
+concurrency:
+  group: aut-portal-sync
+  cancel-in-progress: true
+
 jobs:
   portal-sync:
     runs-on: ubuntu-latest
@@ -28,13 +32,12 @@ jobs:
 
       - name: Run portal sync script
         env:
-          AUT_USERNAME: ${{ secrets.AUT_USERNAME }}
-          AUT_PASSWORD: ${{ secrets.AUT_PASSWORD }}
+          AUT_USERNAME: ${{ secrets.AUT_USER }}
+          AUT_PASSWORD: ${{ secrets.AUT_PASS }}
           N8N_PORTAL_WEBHOOK_URL: ${{ secrets.N8N_PORTAL_WEBHOOK_URL }}
           AUT_PORTAL_DEBUG: "1"
         run: python aut_portal_sync.py
 
-      # فقط اگر ریپو Private است این بخش را برای تست اولیه نگه دار و بعد از اطمینان از خروجی حذف کن
       - name: Upload debug output
         if: always()
         uses: actions/upload-artifact@v4
