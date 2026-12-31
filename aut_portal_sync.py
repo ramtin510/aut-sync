@@ -1,9 +1,10 @@
+import hashlib
 import json
 import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import requests
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 
@@ -21,6 +22,8 @@ WEBHOOK_URL = (
     or ""
 ).strip()
 DEBUG_MODE = os.environ.get("AUT_PORTAL_DEBUG", "0") == "1"
+# مقادیر مجاز: "auto" (اجرای دستی + اجرای صبح)، "always" (همیشه)، "never" (هرگز)
+FETCH_WEEKLY_MODE = os.environ.get("FETCH_WEEKLY_SCHEDULE", "auto").strip().lower()
 
 DEBUG_DIR = "portal_debug"
 if DEBUG_MODE:
@@ -28,6 +31,18 @@ if DEBUG_MODE:
 
 ACADEMIC_MARKER = 'text="برنامه هفتگی" >> visible=true'
 DETAIL_BTN_SELECTOR = 'button:has-text("جزئیات"):visible, a:has-text("جزئیات"):visible'
+DAY_ORDER = {
+    "شنبه": 0,
+    "یک شنبه": 1,
+    "یکشنبه": 1,
+    "دوشنبه": 2,
+    "سه شنبه": 3,
+    "سه‌شنبه": 3,
+    "چهارشنبه": 4,
+    "پنج شنبه": 5,
+    "پنجشنبه": 5,
+    "جمعه": 6,
+}
 
 
 def normalize_fa(text: str) -> str:
@@ -50,6 +65,18 @@ def to_en_digits(text: str) -> str:
 
 def clean_text(text: str) -> str:
     return re.sub(r"[ \t]+", " ", normalize_fa(text or "")).strip()
+
+
+def should_fetch_weekly_schedule() -> bool:
+    if FETCH_WEEKLY_MODE == "always":
+        return True
+    if FETCH_WEEKLY_MODE == "never":
+        return False
+    # در حالت auto: اجراهای دستی همیشه و اجراهای زمان‌بندی‌شده فقط نوبت صبح (قبل از ساعت ۱۲ تهران)
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        return True
+    tehran_tz = timezone(timedelta(hours=3, minutes=30))
+    return datetime.now(tehran_tz).hour < 12
 
 
 def save_debug(page, name: str):
@@ -91,7 +118,6 @@ def wait_for_academic_page(page, timeout_ms: int = 6000) -> bool:
 
 
 def click_visible(page, text: str, timeout_ms: int = 10000):
-    """کلیک دقیق روی دکمه یا لینک قابل مشاهده (اول تطابق کامل متن)."""
     for sel in (
         f'button:text-is("{text}"):visible',
         f'a:text-is("{text}"):visible',
@@ -121,7 +147,7 @@ def click_visible(page, text: str, timeout_ms: int = 10000):
     raise RuntimeError(f"Visible element with text '{text}' not found.")
 
 
-def find_frame_with_text(page, keywords, timeout_ms: int = 8000, step: int = 150):
+def find_frame_with_text(page, keywords, timeout_ms: int = 8000, step: int = 120):
     norm_keywords = [to_en_digits(k) for k in keywords]
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     while time.monotonic() < deadline:
@@ -148,66 +174,7 @@ def get_all_frames_text(page) -> str:
     return "\n".join(chunks)
 
 
-def extract_tables_and_lines(frame):
-    """استخراج جدول‌های واقعی (بدون جدول‌های چیدمان تودرتو) و خطوط متنی تمیز از فریم."""
-    tables = frame.evaluate(
-        """() => {
-            const all = Array.from(document.querySelectorAll('table'));
-            const leaf = all.filter(tbl => !tbl.querySelector('table'));
-            const target = leaf.length ? leaf : all;
-            const out = [];
-            for (const tbl of target) {
-                const rows = [];
-                for (const tr of tbl.querySelectorAll('tr')) {
-                    const cells = Array.from(tr.querySelectorAll('th, td'))
-                        .map(td => (td.innerText || '').replace(/\\s+/g, ' ').trim())
-                        .filter(Boolean);
-                    if (cells.length) rows.push(cells);
-                }
-                if (rows.length) out.push(rows);
-            }
-            return out;
-        }"""
-    )
-    cleaned_tables = [
-        [[clean_text(cell) for cell in row] for row in tbl]
-        for tbl in tables
-    ]
-    raw_text = frame.inner_text("body")
-    lines = [clean_text(ln) for ln in raw_text.splitlines() if clean_text(ln)]
-    return cleaned_tables, lines
-
-
-def log_frame_diagnostics(target_page, label: str):
-    """چاپ خلاصه کوتاه فریم‌ها در لاگ فقط زمانی که جدول گزارش خالی بماند."""
-    info = []
-    for idx, frame in enumerate(target_page.frames):
-        try:
-            txt = clean_text(frame.inner_text("body"))
-            meta = frame.evaluate(
-                """() => ({
-                    tables: document.querySelectorAll('table').length,
-                    embeds: document.querySelectorAll('embed, object').length,
-                    canvases: document.querySelectorAll('canvas').length,
-                    iframes: document.querySelectorAll('iframe').length,
-                })"""
-            )
-            info.append(
-                {
-                    "idx": idx,
-                    "is_main": frame == target_page.main_frame,
-                    "url": frame.url[:120],
-                    "text_len": len(txt),
-                    "sample": txt[:120],
-                    **meta,
-                }
-            )
-        except Exception as e:
-            info.append({"idx": idx, "url": frame.url[:120], "err": str(e)[:80]})
-    print(f"  - [{label} diagnostics] {json.dumps(info, ensure_ascii=False)}")
-
-
-def login_portal(page):
+def login_portal_once(page):
     print("Opening portal...")
     page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=45000)
 
@@ -242,48 +209,53 @@ def login_portal(page):
     else:
         pass_input.press("Enter")
 
-    try:
-        page.wait_for_url(
-            "**/portal.aut.ac.ir/**",
-            wait_until="commit",
-            timeout=45000,
-        )
-    except PlaywrightTimeout:
-        print(f"TIMEOUT_URL: {page.url}")
-        save_debug(page, "01b_after_submit_timeout")
-        try:
-            print(f"TIMEOUT_BODY: {clean_text(page.inner_text('body'))[:400]}")
-        except Exception:
-            pass
-        raise
+    page.wait_for_url(
+        "**/portal.aut.ac.ir/**",
+        wait_until="commit",
+        timeout=45000,
+    )
 
     if not wait_for_any_text(page, ["روزنامه", "اطلاعات تحصیلی"], timeout_ms=35000):
-        print(f"DASHBOARD_TIMEOUT_URL: {page.url}")
-        save_debug(page, "02_dashboard_timeout")
         raise RuntimeError("Portal dashboard did not finish loading.")
 
     save_debug(page, "02_dashboard")
     print("Logged in successfully.")
 
 
-def _extract_newspaper_lines(header):
+def login_portal(page, retries: int = 2):
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            login_portal_once(page)
+            return
+        except Exception as e:
+            last_err = e
+            print(f"Login attempt {attempt}/{retries} failed: {e}")
+            if attempt < retries:
+                page.wait_for_timeout(2000)
+    raise last_err
+
+
+def _extract_dashboard_box_lines(header, title: str, forbidden_siblings):
     raw_block = header.evaluate(
-        """(el) => {
+        """(el, args) => {
+            const { title, forbidden } = args;
             let node = el;
             for (let i = 0; i < 6 && node.parentElement; i++) {
                 node = node.parentElement;
                 const txt = (node.innerText || '').trim();
-                if (txt.includes('روزنامه') && !txt.includes('کارهای آتی') && !txt.includes('تقویم')) {
-                    if (txt.length > 10) return txt;
+                if (txt.includes(title) && !forbidden.some(f => txt.includes(f))) {
+                    if (txt.length > title.length + 2) return txt;
                 }
             }
             return '';
-        }"""
+        }""",
+        {"title": title, "forbidden": forbidden_siblings},
     )
     return [
-        clean_text(ln)
+        to_en_digits(clean_text(ln))
         for ln in raw_block.splitlines()
-        if clean_text(ln) and clean_text(ln) != "روزنامه"
+        if clean_text(ln) and clean_text(ln) != title
     ]
 
 
@@ -292,14 +264,33 @@ def scrape_newspaper(page):
     items = []
     try:
         header = page.get_by_text("روزنامه", exact=True).first
-        items = _extract_newspaper_lines(header)
+        forbidden = ["کارهای آتی", "تقویم", "حسابدار", "پرکاربرد"]
+        items = _extract_dashboard_box_lines(header, "روزنامه", forbidden)
         if not items:
             header.click()
-            page.wait_for_timeout(400)
-            items = _extract_newspaper_lines(header)
+            page.wait_for_timeout(350)
+            items = _extract_dashboard_box_lines(header, "روزنامه", forbidden)
         save_debug(page, "03_newspaper")
     except Exception as e:
         print(f"Warning scraping newspaper: {e}")
+    return items
+
+
+def scrape_upcoming_tasks(page):
+    print("Scraping کارهای آتی...")
+    items = []
+    try:
+        header = page.get_by_text("کارهای آتی", exact=True).first
+        if not header.is_visible():
+            return []
+        forbidden = ["روزنامه", "تقویم", "حسابدار", "پرکاربرد"]
+        items = _extract_dashboard_box_lines(header, "کارهای آتی", forbidden)
+        if not items:
+            header.click()
+            page.wait_for_timeout(350)
+            items = _extract_dashboard_box_lines(header, "کارهای آتی", forbidden)
+    except Exception as e:
+        print(f"Warning scraping upcoming_tasks: {e}")
     return items
 
 
@@ -367,8 +358,50 @@ def open_academic_info(page):
     raise RuntimeError("Could not open اطلاعات تحصیلی page.")
 
 
+def parse_academic_summary(body_txt: str):
+    norm = to_en_digits(body_txt)
+
+    def _find(pattern: str):
+        m = re.search(pattern, norm)
+        return m.group(1) if m else None
+
+    return {
+        "total_gpa": _find(r"معدل\s*کل\s*:\s*([0-9]+(?:\.[0-9]+)?)"),
+        "term_gpa": _find(r"معدل\s*ترم\s*:\s*([0-9]+(?:\.[0-9]+)?)"),
+        "units_passed": _find(r"گذرانده\s*:\s*([0-9]+(?:\.[0-9]+)?)"),
+        "units_taken_total": _find(r"تعداد\s*واحد\s*اخذ\s*شده\s*:\s*([0-9]+(?:\.[0-9]+)?)"),
+        "units_unannounced": _find(r"اعلام\s*نشده\s*:\s*([0-9]+(?:\.[0-9]+)?)"),
+    }
+
+
+def parse_course_card_meta(card_lines):
+    code = None
+    group = None
+    units = None
+    final_grade = None
+
+    for raw_ln in card_lines[1:]:
+        ln = to_en_digits(raw_ln)
+        m_cg = re.search(r"(\d{5,})\s*گروه\s*(\d+)", ln)
+        if m_cg:
+            code, group = m_cg.group(1), m_cg.group(2)
+            continue
+        m_u = re.search(r"واحد\s*کل\s*:\s*([0-9]+(?:\.[0-9]+)?)", ln)
+        if m_u:
+            val = float(m_u.group(1))
+            units = int(val) if val.is_integer() else val
+            continue
+        m_fg = re.search(r"نتیجه\s*نمره\s*:\s*(.+)", ln)
+        if m_fg:
+            fg = clean_text(m_fg.group(1))
+            if fg and fg not in ("نامشخص", "-", "_", "--"):
+                final_grade = fg
+
+    return code, group, units, final_grade
+
+
 def parse_grades_from_text(text: str):
-    grades = []
+    raw_grades = []
     normalized = to_en_digits(text)
     pattern = re.compile(
         r"نوع\s*نمره\s*:\s*([^\n]+?)\s+"
@@ -377,7 +410,7 @@ def parse_grades_from_text(text: str):
         re.MULTILINE,
     )
     for m in pattern.finditer(normalized):
-        grades.append(
+        raw_grades.append(
             {
                 "type": clean_text(m.group(1)),
                 "weight": clean_text(m.group(2)) if m.group(2) else None,
@@ -385,22 +418,35 @@ def parse_grades_from_text(text: str):
             }
         )
 
-    if not grades and "نوع نمره" in normalized:
+    if not raw_grades and "نوع نمره" in normalized:
         lines = [clean_text(x) for x in normalized.splitlines() if clean_text(x)]
         current = {}
         for ln in lines:
             if ln.startswith("نوع نمره"):
                 if current:
-                    grades.append(current)
+                    raw_grades.append(current)
                 current = {"type": clean_text(ln.split(":", 1)[-1])}
             elif "ضریب" in ln and ":" in ln:
                 current["weight"] = clean_text(ln.split(":", 1)[-1])
             elif ln.startswith("نمره") and ":" in ln:
                 current["score"] = clean_text(ln.split(":", 1)[-1])
         if current:
-            grades.append(current)
+            raw_grades.append(current)
 
-    return grades
+    # حذف فیلد weight وقتی صفر یا خالی است تا JSON سبک و خوانا بماند
+    cleaned = []
+    for g in raw_grades:
+        item = {"type": g.get("type", ""), "score": g.get("score", "")}
+        w = g.get("weight")
+        if w:
+            try:
+                if float(w.replace(",", ".")) != 0.0:
+                    item["weight"] = w
+            except ValueError:
+                item["weight"] = w
+        cleaned.append(item)
+
+    return cleaned
 
 
 def is_ta_or_zero_unit(card_text: str) -> bool:
@@ -418,13 +464,16 @@ def scrape_courses_grades(page):
     save_debug(page, "04_academic_info")
 
     semester = None
+    academic_summary = {}
     try:
-        body_txt = clean_text(page.inner_text("body"))
-        m_sem = re.search(r"ترم\s+(?:اول|دوم|تابستان)\s+[۰-۹0-9]{2}-[۰-۹0-9]{2}", body_txt)
+        body_txt = page.inner_text("body")
+        norm_body = to_en_digits(body_txt)
+        m_sem = re.search(r"ترم\s+(?:اول|دوم|تابستان)\s+[0-9]{2}-[0-9]{2}", norm_body)
         if m_sem:
             semester = clean_text(m_sem.group(0))
-    except Exception:
-        pass
+        academic_summary = parse_academic_summary(body_txt)
+    except Exception as e:
+        print(f"Warning parsing academic summary: {e}")
 
     count = page.locator(DETAIL_BTN_SELECTOR).count()
     print(f"Found {count} course cards with جزئیات.")
@@ -456,18 +505,14 @@ def scrape_courses_grades(page):
                 for x in card_text.splitlines()
                 if clean_text(x) and clean_text(x) != "جزئیات"
             ]
-            course_title = card_lines[0] if card_lines else f"Course #{idx + 1}"
+            course_title = to_en_digits(card_lines[0]) if card_lines else f"Course #{idx + 1}"
 
+            # حذف کارت‌های تدریس‌یار و ۰ واحدی بدون باز کردن جزئیات
             if is_ta_or_zero_unit(card_text):
-                results.append(
-                    {
-                        "course": course_title,
-                        "card_meta": card_lines[1:6],
-                        "grades": [],
-                    }
-                )
                 print(f"  - {course_title}: skipped (TA / 0 unit)")
                 continue
+
+            code, group, units, final_grade = parse_course_card_meta(card_lines)
 
             btn.scroll_into_view_if_needed()
             btn.click()
@@ -493,7 +538,10 @@ def scrape_courses_grades(page):
             results.append(
                 {
                     "course": course_title,
-                    "card_meta": card_lines[1:6],
+                    "code": code,
+                    "group": group,
+                    "units": units,
+                    "final_grade": final_grade,
                     "grades": grades,
                 }
             )
@@ -503,13 +551,14 @@ def scrape_courses_grades(page):
         except Exception as e:
             print(f"  - Warning scraping course #{idx + 1}: {e}")
 
-    return semester, results
+    # مرتب‌سازی ثابت برای یکسان ماندن content_hash بین اجراها
+    results.sort(key=lambda c: (c.get("code") or "", c.get("course") or ""))
+    return semester, academic_summary, results
 
 
 def open_report_subpage(page, button_text: str):
-    """باز کردن گزارش از صفحه اطلاعات تحصیلی با اطمینان از تغییر صفحه (یا باز شدن تب جدید)."""
     open_academic_info(page)
-    page.wait_for_timeout(450)  # فرصت کوتاه برای آماده شدن رویدادهای SPA بعد از برگشت
+    page.wait_for_timeout(450)
 
     context = page.context
     initial_pages = len(context.pages)
@@ -519,7 +568,6 @@ def open_report_subpage(page, button_text: str):
 
         deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline:
-            # اگر در تب جدید باز شد
             if len(context.pages) > initial_pages:
                 new_page = context.pages[-1]
                 try:
@@ -528,7 +576,6 @@ def open_report_subpage(page, button_text: str):
                     pass
                 return new_page, True
 
-            # اگر در همین تب وارد زیرصفحه شد (دکمه‌های صفحه قبل ناپدید شدند)
             if not is_academic_page_visible(page):
                 return page, False
 
@@ -541,7 +588,6 @@ def open_report_subpage(page, button_text: str):
 
 
 def wait_for_report_frame(target_page, content_keywords, timeout_ms: int = 22000):
-    """صبر هوشمند برای رندر شدن محتوای گزارش (اولویت با iframeهای داخلی، بدون فریب از breadcrumb)."""
     norm_keywords = [to_en_digits(k) for k in content_keywords]
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     best_child_frame = None
@@ -549,7 +595,6 @@ def wait_for_report_frame(target_page, content_keywords, timeout_ms: int = 22000
     while time.monotonic() < deadline:
         child_frames = [f for f in target_page.frames if f != target_page.main_frame]
 
-        # ۱) اولویت کامل با فریم‌های داخلی (محل رندر گزارش‌ساز بهستان)
         for frame in child_frames:
             try:
                 body_text = to_en_digits(frame.inner_text("body"))
@@ -560,7 +605,7 @@ def wait_for_report_frame(target_page, content_keywords, timeout_ms: int = 22000
                 row_count = frame.locator("table tr").count()
 
                 if has_keyword and row_count > 0:
-                    target_page.wait_for_timeout(400)
+                    target_page.wait_for_timeout(350)
                     return frame
 
                 if has_keyword:
@@ -570,24 +615,21 @@ def wait_for_report_frame(target_page, content_keywords, timeout_ms: int = 22000
             except Exception:
                 continue
 
-        # اگر فریم داخلی با کلیدواژه پیدا شد ولی با div ساخته شده بود (بدون table)، کمی صبر کن و برگردان
         if best_child_frame is not None:
-            target_page.wait_for_timeout(700)
+            target_page.wait_for_timeout(600)
             return best_child_frame
 
-        # ۲) اگر گزارش مستقیماً داخل main_frame (بدون iframe) رندر شده بود
         try:
             main_text = to_en_digits(target_page.main_frame.inner_text("body"))
             if any(k in main_text for k in norm_keywords):
                 if target_page.main_frame.locator("table tr").count() > 0:
-                    target_page.wait_for_timeout(400)
+                    target_page.wait_for_timeout(350)
                     return target_page.main_frame
         except Exception:
             pass
 
-        target_page.wait_for_timeout(250)
+        target_page.wait_for_timeout(200)
 
-    # اگر تا پایان مهلت کلیدواژه پیدا نشد، پرمحتواترین فریم داخلی را برگردان
     child_frames = [f for f in target_page.frames if f != target_page.main_frame]
     richest = None
     richest_len = 0
@@ -602,39 +644,265 @@ def wait_for_report_frame(target_page, content_keywords, timeout_ms: int = 22000
     return richest or target_page.main_frame
 
 
-def scrape_report(page, button_text: str, content_keywords, debug_name: str):
-    target_page, is_popup = open_report_subpage(page, button_text)
+def parse_weekly_schedule_from_frame(frame):
+    """استخراج ساختاریافته برنامه هفتگی همراه با ساعت دقیق شروع و پایان از روی colspan جدول."""
+    raw_entries = frame.evaluate(
+        r"""() => {
+            const toEn = (s) => (s || '')
+                .replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d))
+                .replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d))
+                .replace(/ي/g, 'ی')
+                .replace(/ك/g, 'ک');
+
+            const fmtTime = (mins) => {
+                if (typeof mins !== 'number' || Number.isNaN(mins)) return null;
+                const total = Math.round(mins);
+                const h = Math.floor(total / 60);
+                const m = total % 60;
+                return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+            };
+
+            // انتخاب داخلی‌ترین جدولی که شامل ردیف «روز/ساعت» باشد
+            const candidates = Array.from(document.querySelectorAll('table')).filter(tbl => {
+                const t = toEn(tbl.innerText || '');
+                return t.includes('روز/ساعت') && (t.includes('شنبه') || t.includes('دوشنبه'));
+            });
+            if (!candidates.length) return [];
+            candidates.sort((a, b) => a.querySelectorAll('table').length - b.querySelectorAll('table').length);
+            const table = candidates[0];
+
+            const rows = Array.from(table.querySelectorAll(':scope > tbody > tr, :scope > thead > tr, :scope > tr'));
+            const headerIdx = rows.findIndex(tr => toEn(tr.innerText || '').includes('روز/ساعت'));
+            if (headerIdx < 0) return [];
+
+            // نقشه‌برداری هر ستون گرید به بازه زمانی دقیق بر اساس colspan هدر
+            const slotStart = {};
+            const slotEnd = {};
+            let hc = 0;
+            for (const cell of rows[headerIdx].querySelectorAll(':scope > th, :scope > td')) {
+                const cs = cell.colSpan || 1;
+                const txt = toEn(cell.innerText || '');
+                const matches = [...txt.matchAll(/(\d{1,2}):(\d{2})/g)];
+                if (matches.length >= 2) {
+                    const t0 = parseInt(matches[0][1], 10) * 60 + parseInt(matches[0][2], 10);
+                    const t1 = parseInt(matches[1][1], 10) * 60 + parseInt(matches[1][2], 10);
+                    const step = (t1 - t0) / cs;
+                    for (let k = 0; k < cs; k++) {
+                        slotStart[hc + k] = t0 + k * step;
+                        slotEnd[hc + k] = t0 + (k + 1) * step;
+                    }
+                }
+                hc += cs;
+            }
+
+            // پیمایش ردیف‌های روزهای هفته با درنظر گرفتن rowspan و colspan
+            const occupied = {};
+            const rowDay = {};
+            const results = [];
+
+            for (let r = headerIdx + 1; r < rows.length; r++) {
+                if (!occupied[r]) occupied[r] = {};
+                let c = 0;
+                const cells = rows[r].querySelectorAll(':scope > th, :scope > td');
+                for (const cell of cells) {
+                    while (occupied[r][c]) c++;
+                    const cs = cell.colSpan || 1;
+                    const rs = cell.rowSpan || 1;
+                    const txt = toEn(cell.innerText || '').replace(/\s+/g, ' ').trim();
+
+                    for (let dr = 0; dr < rs; dr++) {
+                        if (!occupied[r + dr]) occupied[r + dr] = {};
+                        for (let dc = 0; dc < cs; dc++) {
+                            occupied[r + dr][c + dc] = true;
+                        }
+                    }
+
+                    if (c === 0) {
+                        if (txt) {
+                            for (let dr = 0; dr < rs; dr++) {
+                                rowDay[r + dr] = txt;
+                            }
+                        }
+                    } else if (txt) {
+                        const startMin = slotStart[c];
+                        const endMin = slotEnd[c + cs - 1];
+                        results.push({
+                            day: rowDay[r] || '',
+                            start_time: fmtTime(startMin),
+                            end_time: fmtTime(endMin),
+                            raw: txt,
+                        });
+                    }
+                    c += cs;
+                }
+            }
+            return results;
+        }"""
+    )
+
+    items = []
+    for entry in raw_entries:
+        day = clean_text(entry.get("day", ""))
+        raw = to_en_digits(clean_text(entry.get("raw", "")))
+        if not raw:
+            continue
+
+        # حذف بخش تکراری «امتحان: ...» از انتهای سلول کلاس (در exam_schedule دقیق‌تر موجود است)
+        class_part = re.split(r"\s*امتحان\s*:", raw, maxsplit=1)[0].strip()
+
+        location = None
+        m_loc = re.search(r"محل\s*:\s*(.+)$", class_part)
+        if m_loc:
+            location = clean_text(m_loc.group(1))
+            class_part = class_part[: m_loc.start()].strip()
+
+        group = None
+        m_grp = re.search(r"گروه\s*:\s*(\d+)", class_part)
+        if m_grp:
+            group = m_grp.group(1)
+            class_part = class_part[: m_grp.start()].strip()
+
+        course = clean_text(class_part)
+        items.append(
+            {
+                "day": day,
+                "start_time": entry.get("start_time"),
+                "end_time": entry.get("end_time"),
+                "course": course,
+                "group": group,
+                "location": location,
+                "is_ta": "تدریس یار" in course,
+            }
+        )
+
+    items.sort(
+        key=lambda x: (
+            DAY_ORDER.get(x.get("day") or "", 99),
+            x.get("start_time") or "99:99",
+            x.get("course") or "",
+        )
+    )
+    return items
+
+
+def parse_exam_schedule_from_frame(frame):
+    """استخراج ساختاریافته برنامه امتحانات بدون جدول‌های مخفی تنظیمات چاپ."""
+    raw_rows = frame.evaluate(
+        """() => {
+            const all = Array.from(document.querySelectorAll('table'));
+            const leaf = all.filter(tbl => !tbl.querySelector('table'));
+            const target = leaf.length ? leaf : all;
+            const rows = [];
+            for (const tbl of target) {
+                for (const tr of tbl.querySelectorAll('tr')) {
+                    const cells = Array.from(tr.querySelectorAll('th, td'))
+                        .map(td => (td.innerText || '').replace(/\\s+/g, ' ').trim());
+                    if (cells.some(Boolean)) rows.push(cells);
+                }
+            }
+            return rows;
+        }"""
+    )
+
+    day_names = set(DAY_ORDER.keys())
+    exams = []
+    seen = set()
+
+    for row in raw_rows:
+        norm_cells = [to_en_digits(clean_text(c)) for c in row]
+
+        # پیدا کردن ستون «شماره و گروه درس» با الگوی 2432903_02
+        anchor = None
+        for i, cell in enumerate(norm_cells):
+            if re.match(r"^\d{5,}_\d+$", cell):
+                anchor = i
+                break
+        if anchor is None:
+            continue
+
+        code, group = norm_cells[anchor].split("_", 1)
+        course = norm_cells[anchor + 1] if anchor + 1 < len(norm_cells) else ""
+        professor = norm_cells[anchor + 2] if anchor + 2 < len(norm_cells) else ""
+
+        if "تدریس یار" in course:
+            continue
+
+        day = None
+        exam_date = None
+        exam_time = None
+        location = None
+
+        for cell in norm_cells[anchor + 3 :]:
+            if not cell or cell in ("--", "-", "_"):
+                continue
+
+            if day is None and cell in day_names:
+                day = cell
+                continue
+
+            m_date = re.search(r"(14\d{2}/\d{2}/\d{2})", cell)
+            m_time = re.search(r"(\d{2}:\d{2}\s*-\s*\d{2}:\d{2})", cell)
+            if m_date or m_time:
+                if m_date:
+                    exam_date = m_date.group(1)
+                if m_time:
+                    exam_time = m_time.group(1).replace(" ", "")
+                continue
+
+            # هر مقدار غیرخالی بعدی (مثل سالن و شماره صندلی) به عنوان محل امتحان ثبت می‌شود
+            if location is None:
+                location = cell
+            else:
+                location = f"{location} - {cell}"
+
+        if not exam_date and not day:
+            continue
+
+        dedup_key = (code, group, exam_date, exam_time)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        exams.append(
+            {
+                "code": code,
+                "group": group,
+                "course": course,
+                "professor": professor,
+                "day": day,
+                "date": exam_date,
+                "time": exam_time,
+                "location": location,
+            }
+        )
+
+    exams.sort(key=lambda x: (x.get("date") or "", x.get("time") or "", x.get("course") or ""))
+    return exams
+
+
+def scrape_weekly_schedule(page):
+    print("Scraping برنامه هفتگی...")
+    target_page, is_popup = open_report_subpage(page, "برنامه هفتگی")
     try:
-        frame = wait_for_report_frame(target_page, content_keywords, timeout_ms=22000)
-        save_debug(target_page, debug_name)
+        frame = wait_for_report_frame(
+            target_page,
+            ["روز/ساعت", "شنبه", "یک شنبه", "دوشنبه"],
+            timeout_ms=22000,
+        )
+        save_debug(target_page, "06_weekly_schedule")
 
-        tables, lines = extract_tables_and_lines(frame)
-
-        # اگر جدول خالی بود و فریم‌های داخلی دیگری وجود داشت، متن همه فریم‌های داخلی را جمع کن
-        if not tables and len(target_page.frames) > 1:
-            extra_tables = []
-            extra_lines = []
+        items = parse_weekly_schedule_from_frame(frame)
+        if not items:
             for f in target_page.frames:
-                if f == target_page.main_frame:
+                if f == frame:
                     continue
                 try:
-                    t, l = extract_tables_and_lines(f)
-                    extra_tables.extend(t)
-                    extra_lines.extend(l)
+                    items = parse_weekly_schedule_from_frame(f)
+                    if items:
+                        break
                 except Exception:
                     continue
-            if extra_tables:
-                tables = extra_tables
-            if extra_lines and len(extra_lines) > len(lines):
-                lines = extra_lines
-
-        if not tables and len(lines) < 8:
-            log_frame_diagnostics(target_page, button_text)
-
-        return {
-            "tables": tables,
-            "lines": lines,
-        }
+        return items
     finally:
         if is_popup:
             try:
@@ -645,147 +913,193 @@ def scrape_report(page, button_text: str, content_keywords, debug_name: str):
             click_breadcrumb_back(page)
 
 
-def scrape_weekly_schedule(page):
-    print("Scraping برنامه هفتگی...")
-    return scrape_report(
-        page,
-        button_text="برنامه هفتگی",
-        content_keywords=[
-            "شنبه",
-            "یکشنبه",
-            "یک شنبه",
-            "دوشنبه",
-            "سه شنبه",
-            "چهارشنبه",
-            "پنجشنبه",
-            "ساعت شروع",
-            "نام درس",
-        ],
-        debug_name="06_weekly_schedule",
-    )
-
-
 def scrape_exam_schedule(page):
     print("Scraping برنامه امتحانی...")
-    return scrape_report(
-        page,
-        button_text="برنامه امتحانی",
-        content_keywords=[
-            "تاریخ امتحان",
-            "تاریخ و ساعت",
-            "ساعت امتحان",
-            "شماره صندلی",
-            "محل برگزاری",
-            "مکان امتحان",
-            "نام درس",
-            "کد درس",
-            "1405/",
-            "1404/",
-            "1406/",
-        ],
-        debug_name="07_exam_schedule",
-    )
+    target_page, is_popup = open_report_subpage(page, "برنامه امتحانی")
+    try:
+        frame = wait_for_report_frame(
+            target_page,
+            ["تاریخ و ساعت", "نام استاد", "شماره و گروه درس", "1405/", "1406/"],
+            timeout_ms=22000,
+        )
+        save_debug(target_page, "07_exam_schedule")
+
+        items = parse_exam_schedule_from_frame(frame)
+        if not items:
+            for f in target_page.frames:
+                if f == frame:
+                    continue
+                try:
+                    items = parse_exam_schedule_from_frame(f)
+                    if items:
+                        break
+                except Exception:
+                    continue
+        return items
+    finally:
+        if is_popup:
+            try:
+                target_page.close()
+            except Exception:
+                pass
+        else:
+            click_breadcrumb_back(page)
+
+
+def compute_content_hash(data: dict) -> str:
+    canonical = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def post_webhook(payload: dict):
+    if not WEBHOOK_URL:
+        print("N8N_PORTAL_WEBHOOK_URL is not set; skipped webhook POST.")
+        return
+    resp = requests.post(WEBHOOK_URL, json=payload, timeout=45)
+    resp.raise_for_status()
+    print(f"Webhook delivered: HTTP {resp.status_code}")
 
 
 def main():
     started_at = time.monotonic()
     semester = None
+    academic_summary = {}
     newspaper = []
+    upcoming_tasks = []
     courses_grades = []
-    weekly_schedule = {"tables": [], "lines": []}
-    exam_schedule = {"tables": [], "lines": []}
+    exam_schedule = []
+    fetch_weekly = should_fetch_weekly_schedule()
+    weekly_schedule = [] if fetch_weekly else None
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-            ],
-        )
-        context = browser.new_context(
-            viewport={"width": 1440, "height": 900},
-            locale="fa-IR",
-            timezone_id="Asia/Tehran",
-        )
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                ],
+            )
+            context = browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                locale="fa-IR",
+                timezone_id="Asia/Tehran",
+            )
 
-        # فقط مدیا و فایل‌های سنگین صفحه لاگین CAS مسدود شوند تا گزارش‌ساز پورتال مختل نشود
-        if not DEBUG_MODE:
+            # مسدودسازی مرحله‌ای: در لاگین و کارت دروس عکس/فونت بلاک می‌شود، قبل از گزارش‌ها آزاد می‌شود
+            block_heavy = {"enabled": not DEBUG_MODE}
+
             def _route_filter(route):
                 req = route.request
                 if req.resource_type == "media":
                     route.abort()
-                elif req.resource_type in ("image", "font") and "accounts.aut.ac.ir" in req.url:
+                elif block_heavy["enabled"] and req.resource_type in ("image", "font"):
                     route.abort()
                 else:
                     route.continue_()
 
             context.route("**/*", _route_filter)
 
-        page = context.new_page()
-        page.set_default_timeout(20000)
-        page.set_default_navigation_timeout(35000)
-
-        try:
-            login_portal(page)
-            newspaper = scrape_newspaper(page)
+            page = context.new_page()
+            page.set_default_timeout(20000)
+            page.set_default_navigation_timeout(35000)
 
             try:
-                semester, courses_grades = scrape_courses_grades(page)
-            except Exception as e:
-                print(f"Warning scraping courses_grades: {e}")
+                login_portal(page, retries=2)
+                newspaper = scrape_newspaper(page)
+                upcoming_tasks = scrape_upcoming_tasks(page)
 
-            try:
-                weekly_schedule = scrape_weekly_schedule(page)
-            except Exception as e:
-                print(f"Warning scraping weekly_schedule: {e}")
+                try:
+                    semester, academic_summary, courses_grades = scrape_courses_grades(page)
+                except Exception as e:
+                    print(f"Warning scraping courses_grades: {e}")
 
-            try:
-                exam_schedule = scrape_exam_schedule(page)
-            except Exception as e:
-                print(f"Warning scraping exam_schedule: {e}")
-        finally:
-            browser.close()
+                # آزادسازی عکس/فونت برای رندر مطمئن گزارش‌ساز بهستان
+                block_heavy["enabled"] = False
 
-    elapsed_sec = round(time.monotonic() - started_at, 1)
+                if fetch_weekly:
+                    try:
+                        weekly_schedule = scrape_weekly_schedule(page)
+                    except Exception as e:
+                        print(f"Warning scraping weekly_schedule: {e}")
+                else:
+                    print("Skipping برنامه هفتگی (afternoon scheduled run).")
 
-    payload = {
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "semester": semester,
-        "newspaper": newspaper,
-        "courses_grades": courses_grades,
-        "weekly_schedule": weekly_schedule,
-        "exam_schedule": exam_schedule,
-    }
+                try:
+                    exam_schedule = scrape_exam_schedule(page)
+                except Exception as e:
+                    print(f"Warning scraping exam_schedule: {e}")
+            finally:
+                browser.close()
 
-    if DEBUG_MODE:
-        with open(os.path.join(DEBUG_DIR, "portal_output.json"), "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        elapsed_sec = round(time.monotonic() - started_at, 1)
 
-    print(
-        json.dumps(
+        # هش یکتا فقط از داده‌های پویا (ثابت بین اجرای صبح و عصر تا در n8n مقایسه دقیق باشد)
+        content_hash = compute_content_hash(
             {
-                "elapsed_sec": elapsed_sec,
                 "semester": semester,
-                "newspaper_items": len(newspaper),
-                "courses_checked": len(courses_grades),
-                "courses_with_grades": sum(1 for c in courses_grades if c["grades"]),
-                "weekly_tables": len(weekly_schedule["tables"]),
-                "weekly_lines": len(weekly_schedule["lines"]),
-                "exam_tables": len(exam_schedule["tables"]),
-                "exam_lines": len(exam_schedule["lines"]),
-            },
-            ensure_ascii=False,
+                "academic_summary": academic_summary,
+                "newspaper": newspaper,
+                "upcoming_tasks": upcoming_tasks,
+                "courses_grades": courses_grades,
+                "exam_schedule": exam_schedule,
+            }
         )
-    )
 
-    if WEBHOOK_URL:
-        resp = requests.post(WEBHOOK_URL, json=payload, timeout=45)
-        resp.raise_for_status()
-        print(f"Webhook delivered: HTTP {resp.status_code}")
-    else:
-        print("N8N_PORTAL_WEBHOOK_URL is not set; skipped webhook POST.")
+        payload = {
+            "status": "ok",
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "elapsed_sec": elapsed_sec,
+            "content_hash": content_hash,
+            "semester": semester,
+            "academic_summary": academic_summary,
+            "newspaper": newspaper,
+            "upcoming_tasks": upcoming_tasks,
+            "courses_grades": courses_grades,
+            "exam_schedule": exam_schedule,
+            "weekly_schedule": weekly_schedule,
+        }
+
+        if DEBUG_MODE:
+            with open(os.path.join(DEBUG_DIR, "portal_output.json"), "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+
+        print(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "elapsed_sec": elapsed_sec,
+                    "content_hash": content_hash[:12],
+                    "semester": semester,
+                    "newspaper_items": len(newspaper),
+                    "upcoming_tasks": len(upcoming_tasks),
+                    "courses_checked": len(courses_grades),
+                    "courses_with_grades": sum(1 for c in courses_grades if c["grades"]),
+                    "exams_count": len(exam_schedule),
+                    "weekly_classes": len(weekly_schedule) if weekly_schedule is not None else "skipped",
+                },
+                ensure_ascii=False,
+            )
+        )
+
+        post_webhook(payload)
+
+    except Exception as err:
+        elapsed_sec = round(time.monotonic() - started_at, 1)
+        error_payload = {
+            "status": "error",
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "elapsed_sec": elapsed_sec,
+            "error_type": type(err).__name__,
+            "error_message": str(err)[:500],
+        }
+        print(f"FATAL ERROR: {error_payload}")
+        try:
+            post_webhook(error_payload)
+        except Exception as wh_err:
+            print(f"Failed to deliver error webhook: {wh_err}")
+        raise
 
 
 if __name__ == "__main__":
