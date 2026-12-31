@@ -26,7 +26,6 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
           pip install requests playwright
           playwright install chromium
 
@@ -35,13 +34,5 @@ jobs:
           AUT_USERNAME: ${{ secrets.AUT_USER }}
           AUT_PASSWORD: ${{ secrets.AUT_PASS }}
           N8N_PORTAL_WEBHOOK_URL: ${{ secrets.N8N_PORTAL_WEBHOOK_URL }}
-          AUT_PORTAL_DEBUG: "1"
+          AUT_PORTAL_DEBUG: "0"
         run: python aut_portal_sync.py
-
-      - name: Upload debug output
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: portal-debug
-          path: portal_debug/
-          retention-days: 1
