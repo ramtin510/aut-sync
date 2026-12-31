@@ -532,4 +532,261 @@ def open_report_subpage(page, button_text: str):
             if not is_academic_page_visible(page):
                 return page, False
 
-            page
+            page.wait_for_timeout(150)
+
+        print(f"  - Retrying click on '{button_text}' (attempt {attempt + 2})...")
+        page.wait_for_timeout(600)
+
+    raise RuntimeError(f"Clicking '{button_text}' did not leave اطلاعات تحصیلی page.")
+
+
+def wait_for_report_frame(target_page, content_keywords, timeout_ms: int = 22000):
+    """صبر هوشمند برای رندر شدن محتوای گزارش (اولویت با iframeهای داخلی، بدون فریب از breadcrumb)."""
+    norm_keywords = [to_en_digits(k) for k in content_keywords]
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    best_child_frame = None
+
+    while time.monotonic() < deadline:
+        child_frames = [f for f in target_page.frames if f != target_page.main_frame]
+
+        # ۱) اولویت کامل با فریم‌های داخلی (محل رندر گزارش‌ساز بهستان)
+        for frame in child_frames:
+            try:
+                body_text = to_en_digits(frame.inner_text("body"))
+                if not body_text or len(body_text.strip()) < 15:
+                    continue
+
+                has_keyword = any(k in body_text for k in norm_keywords)
+                row_count = frame.locator("table tr").count()
+
+                if has_keyword and row_count > 0:
+                    target_page.wait_for_timeout(400)
+                    return frame
+
+                if has_keyword:
+                    best_child_frame = frame
+                elif row_count >= 2 and len(body_text.strip()) > 60:
+                    best_child_frame = best_child_frame or frame
+            except Exception:
+                continue
+
+        # اگر فریم داخلی با کلیدواژه پیدا شد ولی با div ساخته شده بود (بدون table)، کمی صبر کن و برگردان
+        if best_child_frame is not None:
+            target_page.wait_for_timeout(700)
+            return best_child_frame
+
+        # ۲) اگر گزارش مستقیماً داخل main_frame (بدون iframe) رندر شده بود
+        try:
+            main_text = to_en_digits(target_page.main_frame.inner_text("body"))
+            if any(k in main_text for k in norm_keywords):
+                if target_page.main_frame.locator("table tr").count() > 0:
+                    target_page.wait_for_timeout(400)
+                    return target_page.main_frame
+        except Exception:
+            pass
+
+        target_page.wait_for_timeout(250)
+
+    # اگر تا پایان مهلت کلیدواژه پیدا نشد، پرمحتواترین فریم داخلی را برگردان
+    child_frames = [f for f in target_page.frames if f != target_page.main_frame]
+    richest = None
+    richest_len = 0
+    for frame in child_frames:
+        try:
+            ln = len(frame.inner_text("body").strip())
+            if ln > richest_len:
+                richest_len = ln
+                richest = frame
+        except Exception:
+            continue
+    return richest or target_page.main_frame
+
+
+def scrape_report(page, button_text: str, content_keywords, debug_name: str):
+    target_page, is_popup = open_report_subpage(page, button_text)
+    try:
+        frame = wait_for_report_frame(target_page, content_keywords, timeout_ms=22000)
+        save_debug(target_page, debug_name)
+
+        tables, lines = extract_tables_and_lines(frame)
+
+        # اگر جدول خالی بود و فریم‌های داخلی دیگری وجود داشت، متن همه فریم‌های داخلی را جمع کن
+        if not tables and len(target_page.frames) > 1:
+            extra_tables = []
+            extra_lines = []
+            for f in target_page.frames:
+                if f == target_page.main_frame:
+                    continue
+                try:
+                    t, l = extract_tables_and_lines(f)
+                    extra_tables.extend(t)
+                    extra_lines.extend(l)
+                except Exception:
+                    continue
+            if extra_tables:
+                tables = extra_tables
+            if extra_lines and len(extra_lines) > len(lines):
+                lines = extra_lines
+
+        if not tables and len(lines) < 8:
+            log_frame_diagnostics(target_page, button_text)
+
+        return {
+            "tables": tables,
+            "lines": lines,
+        }
+    finally:
+        if is_popup:
+            try:
+                target_page.close()
+            except Exception:
+                pass
+        else:
+            click_breadcrumb_back(page)
+
+
+def scrape_weekly_schedule(page):
+    print("Scraping برنامه هفتگی...")
+    return scrape_report(
+        page,
+        button_text="برنامه هفتگی",
+        content_keywords=[
+            "شنبه",
+            "یکشنبه",
+            "یک شنبه",
+            "دوشنبه",
+            "سه شنبه",
+            "چهارشنبه",
+            "پنجشنبه",
+            "ساعت شروع",
+            "نام درس",
+        ],
+        debug_name="06_weekly_schedule",
+    )
+
+
+def scrape_exam_schedule(page):
+    print("Scraping برنامه امتحانی...")
+    return scrape_report(
+        page,
+        button_text="برنامه امتحانی",
+        content_keywords=[
+            "تاریخ امتحان",
+            "تاریخ و ساعت",
+            "ساعت امتحان",
+            "شماره صندلی",
+            "محل برگزاری",
+            "مکان امتحان",
+            "نام درس",
+            "کد درس",
+            "1405/",
+            "1404/",
+            "1406/",
+        ],
+        debug_name="07_exam_schedule",
+    )
+
+
+def main():
+    started_at = time.monotonic()
+    semester = None
+    newspaper = []
+    courses_grades = []
+    weekly_schedule = {"tables": [], "lines": []}
+    exam_schedule = {"tables": [], "lines": []}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+            ],
+        )
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            locale="fa-IR",
+            timezone_id="Asia/Tehran",
+        )
+
+        # فقط مدیا و فایل‌های سنگین صفحه لاگین CAS مسدود شوند تا گزارش‌ساز پورتال مختل نشود
+        if not DEBUG_MODE:
+            def _route_filter(route):
+                req = route.request
+                if req.resource_type == "media":
+                    route.abort()
+                elif req.resource_type in ("image", "font") and "accounts.aut.ac.ir" in req.url:
+                    route.abort()
+                else:
+                    route.continue_()
+
+            context.route("**/*", _route_filter)
+
+        page = context.new_page()
+        page.set_default_timeout(20000)
+        page.set_default_navigation_timeout(35000)
+
+        try:
+            login_portal(page)
+            newspaper = scrape_newspaper(page)
+
+            try:
+                semester, courses_grades = scrape_courses_grades(page)
+            except Exception as e:
+                print(f"Warning scraping courses_grades: {e}")
+
+            try:
+                weekly_schedule = scrape_weekly_schedule(page)
+            except Exception as e:
+                print(f"Warning scraping weekly_schedule: {e}")
+
+            try:
+                exam_schedule = scrape_exam_schedule(page)
+            except Exception as e:
+                print(f"Warning scraping exam_schedule: {e}")
+        finally:
+            browser.close()
+
+    elapsed_sec = round(time.monotonic() - started_at, 1)
+
+    payload = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "semester": semester,
+        "newspaper": newspaper,
+        "courses_grades": courses_grades,
+        "weekly_schedule": weekly_schedule,
+        "exam_schedule": exam_schedule,
+    }
+
+    if DEBUG_MODE:
+        with open(os.path.join(DEBUG_DIR, "portal_output.json"), "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+
+    print(
+        json.dumps(
+            {
+                "elapsed_sec": elapsed_sec,
+                "semester": semester,
+                "newspaper_items": len(newspaper),
+                "courses_checked": len(courses_grades),
+                "courses_with_grades": sum(1 for c in courses_grades if c["grades"]),
+                "weekly_tables": len(weekly_schedule["tables"]),
+                "weekly_lines": len(weekly_schedule["lines"]),
+                "exam_tables": len(exam_schedule["tables"]),
+                "exam_lines": len(exam_schedule["lines"]),
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    if WEBHOOK_URL:
+        resp = requests.post(WEBHOOK_URL, json=payload, timeout=45)
+        resp.raise_for_status()
+        print(f"Webhook delivered: HTTP {resp.status_code}")
+    else:
+        print("N8N_PORTAL_WEBHOOK_URL is not set; skipped webhook POST.")
+
+
+if __name__ == "__main__":
+    main()
