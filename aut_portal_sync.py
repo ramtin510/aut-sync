@@ -22,7 +22,6 @@ WEBHOOK_URL = (
     or ""
 ).strip()
 DEBUG_MODE = os.environ.get("AUT_PORTAL_DEBUG", "0") == "1"
-# مقادیر مجاز: "auto" (اجرای دستی + اجرای صبح)، "always" (همیشه)، "never" (هرگز)
 FETCH_WEEKLY_MODE = os.environ.get("FETCH_WEEKLY_SCHEDULE", "auto").strip().lower()
 
 DEBUG_DIR = "portal_debug"
@@ -72,7 +71,6 @@ def should_fetch_weekly_schedule() -> bool:
         return True
     if FETCH_WEEKLY_MODE == "never":
         return False
-    # در حالت auto: اجراهای دستی همیشه و اجراهای زمان‌بندی‌شده فقط نوبت صبح (قبل از ساعت ۱۲ تهران)
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         return True
     tehran_tz = timezone(timedelta(hours=3, minutes=30))
@@ -174,20 +172,68 @@ def get_all_frames_text(page) -> str:
     return "\n".join(chunks)
 
 
+def get_page_diagnostic(page, http_status=None) -> str:
+    try:
+        title = clean_text(page.title())
+    except Exception:
+        title = ""
+    try:
+        body_sample = clean_text(page.inner_text("body"))[:260]
+    except Exception:
+        body_sample = ""
+    return (
+        f"http_status={http_status} | url={page.url} | "
+        f"title={title!r} | body={body_sample!r}"
+    )
+
+
 def login_portal_once(page):
     print("Opening portal...")
-    page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=45000)
+    resp = page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=45000)
+    http_status = resp.status if resp else None
 
-    if "accounts.aut.ac.ir" not in page.url:
-        sso_btn = page.get_by_text("ورود از درگاه سامانه یکپارچه", exact=False).first
-        sso_btn.wait_for(state="visible", timeout=25000)
-        save_debug(page, "01_portal_login")
-        sso_btn.click()
-        page.wait_for_url(
-            "**/accounts.aut.ac.ir/**",
-            wait_until="domcontentloaded",
-            timeout=25000,
-        )
+    # صبر هوشمند روی یکی از سه وضعیت: دکمه ورود یکپارچه، فرم لاگین CAS یا داشبورد
+    deadline = time.monotonic() + 25.0
+    reached_sso = False
+    while time.monotonic() < deadline:
+        if "accounts.aut.ac.ir" in page.url:
+            reached_sso = True
+            break
+
+        try:
+            body_norm = normalize_fa(page.inner_text("body"))
+            if "اطلاعات تحصیلی" in body_norm and "روزنامه" in body_norm:
+                print("Already logged in.")
+                return
+        except Exception:
+            pass
+
+        for btn_text in ("ورود از درگاه سامانه یکپارچه", "سامانه یکپارچه"):
+            loc = page.get_by_text(btn_text, exact=False)
+            if loc.count() > 0:
+                try:
+                    if loc.first.is_visible():
+                        save_debug(page, "01_portal_login")
+                        loc.first.click(timeout=10000)
+                        page.wait_for_url(
+                            "**/accounts.aut.ac.ir/**",
+                            wait_until="domcontentloaded",
+                            timeout=25000,
+                        )
+                        reached_sso = True
+                        break
+                except Exception:
+                    pass
+        if reached_sso:
+            break
+
+        page.wait_for_timeout(250)
+
+    if not reached_sso:
+        diag = get_page_diagnostic(page, http_status)
+        print(f"LOGIN_PAGE_DIAG: {diag}")
+        save_debug(page, "01_login_page_timeout")
+        raise RuntimeError(f"SSO button not found on portal login page ({diag})")
 
     user_input = page.locator(
         'input[name="username"]:visible, input#username:visible, input[type="text"]:visible'
@@ -209,14 +255,23 @@ def login_portal_once(page):
     else:
         pass_input.press("Enter")
 
-    page.wait_for_url(
-        "**/portal.aut.ac.ir/**",
-        wait_until="commit",
-        timeout=45000,
-    )
+    try:
+        page.wait_for_url(
+            "**/portal.aut.ac.ir/**",
+            wait_until="commit",
+            timeout=45000,
+        )
+    except PlaywrightTimeout:
+        diag = get_page_diagnostic(page)
+        print(f"SSO_SUBMIT_DIAG: {diag}")
+        save_debug(page, "01b_after_submit_timeout")
+        raise RuntimeError(f"Did not redirect back to portal after SSO submit ({diag})")
 
     if not wait_for_any_text(page, ["روزنامه", "اطلاعات تحصیلی"], timeout_ms=35000):
-        raise RuntimeError("Portal dashboard did not finish loading.")
+        diag = get_page_diagnostic(page)
+        print(f"DASHBOARD_DIAG: {diag}")
+        save_debug(page, "02_dashboard_timeout")
+        raise RuntimeError(f"Portal dashboard did not finish loading ({diag})")
 
     save_debug(page, "02_dashboard")
     print("Logged in successfully.")
@@ -232,7 +287,7 @@ def login_portal(page, retries: int = 2):
             last_err = e
             print(f"Login attempt {attempt}/{retries} failed: {e}")
             if attempt < retries:
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(2500)
     raise last_err
 
 
@@ -433,7 +488,6 @@ def parse_grades_from_text(text: str):
         if current:
             raw_grades.append(current)
 
-    # حذف فیلد weight وقتی صفر یا خالی است تا JSON سبک و خوانا بماند
     cleaned = []
     for g in raw_grades:
         item = {"type": g.get("type", ""), "score": g.get("score", "")}
@@ -507,7 +561,6 @@ def scrape_courses_grades(page):
             ]
             course_title = to_en_digits(card_lines[0]) if card_lines else f"Course #{idx + 1}"
 
-            # حذف کارت‌های تدریس‌یار و ۰ واحدی بدون باز کردن جزئیات
             if is_ta_or_zero_unit(card_text):
                 print(f"  - {course_title}: skipped (TA / 0 unit)")
                 continue
@@ -551,7 +604,6 @@ def scrape_courses_grades(page):
         except Exception as e:
             print(f"  - Warning scraping course #{idx + 1}: {e}")
 
-    # مرتب‌سازی ثابت برای یکسان ماندن content_hash بین اجراها
     results.sort(key=lambda c: (c.get("code") or "", c.get("course") or ""))
     return semester, academic_summary, results
 
@@ -645,7 +697,6 @@ def wait_for_report_frame(target_page, content_keywords, timeout_ms: int = 22000
 
 
 def parse_weekly_schedule_from_frame(frame):
-    """استخراج ساختاریافته برنامه هفتگی همراه با ساعت دقیق شروع و پایان از روی colspan جدول."""
     raw_entries = frame.evaluate(
         r"""() => {
             const toEn = (s) => (s || '')
@@ -662,7 +713,6 @@ def parse_weekly_schedule_from_frame(frame):
                 return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
             };
 
-            // انتخاب داخلی‌ترین جدولی که شامل ردیف «روز/ساعت» باشد
             const candidates = Array.from(document.querySelectorAll('table')).filter(tbl => {
                 const t = toEn(tbl.innerText || '');
                 return t.includes('روز/ساعت') && (t.includes('شنبه') || t.includes('دوشنبه'));
@@ -675,7 +725,6 @@ def parse_weekly_schedule_from_frame(frame):
             const headerIdx = rows.findIndex(tr => toEn(tr.innerText || '').includes('روز/ساعت'));
             if (headerIdx < 0) return [];
 
-            // نقشه‌برداری هر ستون گرید به بازه زمانی دقیق بر اساس colspan هدر
             const slotStart = {};
             const slotEnd = {};
             let hc = 0;
@@ -695,7 +744,6 @@ def parse_weekly_schedule_from_frame(frame):
                 hc += cs;
             }
 
-            // پیمایش ردیف‌های روزهای هفته با درنظر گرفتن rowspan و colspan
             const occupied = {};
             const rowDay = {};
             const results = [];
@@ -747,7 +795,6 @@ def parse_weekly_schedule_from_frame(frame):
         if not raw:
             continue
 
-        # حذف بخش تکراری «امتحان: ...» از انتهای سلول کلاس (در exam_schedule دقیق‌تر موجود است)
         class_part = re.split(r"\s*امتحان\s*:", raw, maxsplit=1)[0].strip()
 
         location = None
@@ -786,7 +833,6 @@ def parse_weekly_schedule_from_frame(frame):
 
 
 def parse_exam_schedule_from_frame(frame):
-    """استخراج ساختاریافته برنامه امتحانات بدون جدول‌های مخفی تنظیمات چاپ."""
     raw_rows = frame.evaluate(
         """() => {
             const all = Array.from(document.querySelectorAll('table'));
@@ -811,7 +857,6 @@ def parse_exam_schedule_from_frame(frame):
     for row in raw_rows:
         norm_cells = [to_en_digits(clean_text(c)) for c in row]
 
-        # پیدا کردن ستون «شماره و گروه درس» با الگوی 2432903_02
         anchor = None
         for i, cell in enumerate(norm_cells):
             if re.match(r"^\d{5,}_\d+$", cell):
@@ -849,7 +894,6 @@ def parse_exam_schedule_from_frame(frame):
                     exam_time = m_time.group(1).replace(" ", "")
                 continue
 
-            # هر مقدار غیرخالی بعدی (مثل سالن و شماره صندلی) به عنوان محل امتحان ثبت می‌شود
             if location is None:
                 location = cell
             else:
@@ -882,225 +926,4 @@ def parse_exam_schedule_from_frame(frame):
 
 def scrape_weekly_schedule(page):
     print("Scraping برنامه هفتگی...")
-    target_page, is_popup = open_report_subpage(page, "برنامه هفتگی")
-    try:
-        frame = wait_for_report_frame(
-            target_page,
-            ["روز/ساعت", "شنبه", "یک شنبه", "دوشنبه"],
-            timeout_ms=22000,
-        )
-        save_debug(target_page, "06_weekly_schedule")
-
-        items = parse_weekly_schedule_from_frame(frame)
-        if not items:
-            for f in target_page.frames:
-                if f == frame:
-                    continue
-                try:
-                    items = parse_weekly_schedule_from_frame(f)
-                    if items:
-                        break
-                except Exception:
-                    continue
-        return items
-    finally:
-        if is_popup:
-            try:
-                target_page.close()
-            except Exception:
-                pass
-        else:
-            click_breadcrumb_back(page)
-
-
-def scrape_exam_schedule(page):
-    print("Scraping برنامه امتحانی...")
-    target_page, is_popup = open_report_subpage(page, "برنامه امتحانی")
-    try:
-        frame = wait_for_report_frame(
-            target_page,
-            ["تاریخ و ساعت", "نام استاد", "شماره و گروه درس", "1405/", "1406/"],
-            timeout_ms=22000,
-        )
-        save_debug(target_page, "07_exam_schedule")
-
-        items = parse_exam_schedule_from_frame(frame)
-        if not items:
-            for f in target_page.frames:
-                if f == frame:
-                    continue
-                try:
-                    items = parse_exam_schedule_from_frame(f)
-                    if items:
-                        break
-                except Exception:
-                    continue
-        return items
-    finally:
-        if is_popup:
-            try:
-                target_page.close()
-            except Exception:
-                pass
-        else:
-            click_breadcrumb_back(page)
-
-
-def compute_content_hash(data: dict) -> str:
-    canonical = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def post_webhook(payload: dict):
-    if not WEBHOOK_URL:
-        print("N8N_PORTAL_WEBHOOK_URL is not set; skipped webhook POST.")
-        return
-    resp = requests.post(WEBHOOK_URL, json=payload, timeout=45)
-    resp.raise_for_status()
-    print(f"Webhook delivered: HTTP {resp.status_code}")
-
-
-def main():
-    started_at = time.monotonic()
-    semester = None
-    academic_summary = {}
-    newspaper = []
-    upcoming_tasks = []
-    courses_grades = []
-    exam_schedule = []
-    fetch_weekly = should_fetch_weekly_schedule()
-    weekly_schedule = [] if fetch_weekly else None
-
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                ],
-            )
-            context = browser.new_context(
-                viewport={"width": 1440, "height": 900},
-                locale="fa-IR",
-                timezone_id="Asia/Tehran",
-            )
-
-            # مسدودسازی مرحله‌ای: در لاگین و کارت دروس عکس/فونت بلاک می‌شود، قبل از گزارش‌ها آزاد می‌شود
-            block_heavy = {"enabled": not DEBUG_MODE}
-
-            def _route_filter(route):
-                req = route.request
-                if req.resource_type == "media":
-                    route.abort()
-                elif block_heavy["enabled"] and req.resource_type in ("image", "font"):
-                    route.abort()
-                else:
-                    route.continue_()
-
-            context.route("**/*", _route_filter)
-
-            page = context.new_page()
-            page.set_default_timeout(20000)
-            page.set_default_navigation_timeout(35000)
-
-            try:
-                login_portal(page, retries=2)
-                newspaper = scrape_newspaper(page)
-                upcoming_tasks = scrape_upcoming_tasks(page)
-
-                try:
-                    semester, academic_summary, courses_grades = scrape_courses_grades(page)
-                except Exception as e:
-                    print(f"Warning scraping courses_grades: {e}")
-
-                # آزادسازی عکس/فونت برای رندر مطمئن گزارش‌ساز بهستان
-                block_heavy["enabled"] = False
-
-                if fetch_weekly:
-                    try:
-                        weekly_schedule = scrape_weekly_schedule(page)
-                    except Exception as e:
-                        print(f"Warning scraping weekly_schedule: {e}")
-                else:
-                    print("Skipping برنامه هفتگی (afternoon scheduled run).")
-
-                try:
-                    exam_schedule = scrape_exam_schedule(page)
-                except Exception as e:
-                    print(f"Warning scraping exam_schedule: {e}")
-            finally:
-                browser.close()
-
-        elapsed_sec = round(time.monotonic() - started_at, 1)
-
-        # هش یکتا فقط از داده‌های پویا (ثابت بین اجرای صبح و عصر تا در n8n مقایسه دقیق باشد)
-        content_hash = compute_content_hash(
-            {
-                "semester": semester,
-                "academic_summary": academic_summary,
-                "newspaper": newspaper,
-                "upcoming_tasks": upcoming_tasks,
-                "courses_grades": courses_grades,
-                "exam_schedule": exam_schedule,
-            }
-        )
-
-        payload = {
-            "status": "ok",
-            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-            "elapsed_sec": elapsed_sec,
-            "content_hash": content_hash,
-            "semester": semester,
-            "academic_summary": academic_summary,
-            "newspaper": newspaper,
-            "upcoming_tasks": upcoming_tasks,
-            "courses_grades": courses_grades,
-            "exam_schedule": exam_schedule,
-            "weekly_schedule": weekly_schedule,
-        }
-
-        if DEBUG_MODE:
-            with open(os.path.join(DEBUG_DIR, "portal_output.json"), "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-
-        print(
-            json.dumps(
-                {
-                    "status": "ok",
-                    "elapsed_sec": elapsed_sec,
-                    "content_hash": content_hash[:12],
-                    "semester": semester,
-                    "newspaper_items": len(newspaper),
-                    "upcoming_tasks": len(upcoming_tasks),
-                    "courses_checked": len(courses_grades),
-                    "courses_with_grades": sum(1 for c in courses_grades if c["grades"]),
-                    "exams_count": len(exam_schedule),
-                    "weekly_classes": len(weekly_schedule) if weekly_schedule is not None else "skipped",
-                },
-                ensure_ascii=False,
-            )
-        )
-
-        post_webhook(payload)
-
-    except Exception as err:
-        elapsed_sec = round(time.monotonic() - started_at, 1)
-        error_payload = {
-            "status": "error",
-            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-            "elapsed_sec": elapsed_sec,
-            "error_type": type(err).__name__,
-            "error_message": str(err)[:500],
-        }
-        print(f"FATAL ERROR: {error_payload}")
-        try:
-            post_webhook(error_payload)
-        except Exception as wh_err:
-            print(f"Failed to deliver error webhook: {wh_err}")
-        raise
-
-
-if __name__ == "__main__":
-    main()
+    target_page, is_popup = open_report_subpage(page
