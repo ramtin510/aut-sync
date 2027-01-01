@@ -2,10 +2,6 @@ name: AUT Portal Sync
 
 on:
   workflow_dispatch:
-  schedule:
-    # حدود 08:00 و 17:00 به وقت تهران (07:57 و 16:57 برای دور زدن شلوغی دقیقه 30 گیت‌هاب - UTC+3:30)
-    - cron: "27 4 * * *"
-    - cron: "27 13 * * *"
 
 concurrency:
   group: aut-portal-sync
