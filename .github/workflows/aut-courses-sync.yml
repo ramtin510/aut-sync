@@ -2,10 +2,6 @@ name: AUT Courses Sync
 
 on:
   workflow_dispatch:
-  schedule:
-    # حدود 08:03 و 17:03 به وقت تهران (دور زدن شلوغی دقیقه 30 گیت‌هاب و فاصله از سینک پورتال - UTC+3:30)
-    - cron: "33 4 * * *"
-    - cron: "33 13 * * *"
 
 concurrency:
   group: aut-courses-sync
